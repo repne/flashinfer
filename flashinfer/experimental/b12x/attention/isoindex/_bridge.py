@@ -128,7 +128,14 @@ def _stage_strided_qk_kernel(
 
 @register_native_triton_jit
 @triton.jit(
-    do_not_specialize=["rows", "rope_position_rows", "raw_key_row_stride"]
+    do_not_specialize=[
+        "rows",
+        "rope_position_rows",
+        "rope_position_row_stride",
+        "rope_position_axis_stride",
+        "raw_state_slot_stride",
+        "raw_key_row_stride",
+    ]
 )
 def _extract_completed_groups_kernel(
     raw_index_key,
@@ -327,7 +334,7 @@ def _extract_completed_groups_kernel(
         current_rope = tl.load(
             rope_positions
             + first_current_row * rope_position_row_stride
-            + axis * rope_position_axis_stride,
+            + axis.to(tl.int64) * rope_position_axis_stride,
             mask=first_from_current & in_rotary,
             other=0,
         ).to(tl.int64)

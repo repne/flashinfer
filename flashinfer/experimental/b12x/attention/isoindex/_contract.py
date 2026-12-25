@@ -139,6 +139,19 @@ def cache_requirements(
     kv_format: str | None = None,
 ) -> CacheRequirements:
     """Describe IsoIndex cache storage without requiring a device or pool capacity."""
+    for name, val in (
+        ("main_page_size", main_page_size),
+        ("kv_heads", kv_heads),
+        ("head_dim", head_dim),
+        ("index_head_dim", index_head_dim),
+        ("compress_ratio", compress_ratio),
+        ("budget", budget),
+        ("lsb_bits", lsb_bits),
+        ("position_axes", position_axes),
+        ("max_speculative_tokens", max_speculative_tokens),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise TypeError(f"{name} must be an integer")
     if int(main_page_size) != PAGE_TOKENS:
         raise ValueError(
             f"IsoIndex requires main_page_size={PAGE_TOKENS}, got {main_page_size}"
@@ -336,6 +349,31 @@ class Caps:
         object.__setattr__(self, "device", _canonical_device(self.device))
         if self.device.type != "cuda":
             raise ValueError(f"IsoIndex requires a CUDA device, got {self.device}")
+        for name in (
+            "max_batch",
+            "max_raw_state_slots",
+            "max_q_rows",
+            "max_seq_len",
+            "num_main_cache_pages",
+            "num_compressed_cache_pages",
+            "main_page_size",
+            "compressed_page_size",
+            "max_speculative_tokens",
+            "q_heads",
+            "kv_heads",
+            "head_dim",
+            "index_heads",
+            "index_kv_heads",
+            "index_head_dim",
+            "index_rotary_dim",
+            "compress_ratio",
+            "budget",
+            "lsb_bits",
+            "position_axes",
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise TypeError(f"{name} must be an integer")
         if int(self.main_page_size) != PAGE_TOKENS:
             raise ValueError(
                 f"IsoIndex requires main_page_size={PAGE_TOKENS}, got {self.main_page_size}"
@@ -370,6 +408,8 @@ class Caps:
         object.__setattr__(self, "z_param", float(self.z_param))
         if not isinstance(self.single_token_per_request, bool):
             raise TypeError("single_token_per_request must be a bool")
+        if not isinstance(self.mrope_interleaved, bool):
+            raise TypeError("mrope_interleaved must be a bool")
 
         for name in (
             "max_batch",
@@ -390,7 +430,12 @@ class Caps:
                 "raw_ring_capacity must divide main_page_size and cover "
                 "speculative history"
             )
-        if not math.isfinite(float(self.rms_norm_eps)) or float(self.rms_norm_eps) <= 0:
+        if (
+            isinstance(self.rms_norm_eps, bool)
+            or not isinstance(self.rms_norm_eps, (int, float))
+            or not math.isfinite(float(self.rms_norm_eps))
+            or float(self.rms_norm_eps) <= 0
+        ):
             raise ValueError("rms_norm_eps must be finite and positive")
         if int(self.max_raw_state_slots) < int(self.max_batch):
             raise ValueError("max_raw_state_slots must be at least max_batch")
@@ -462,8 +507,11 @@ class Caps:
         else:
             if self.mrope_sections is None or len(self.mrope_sections) != 3:
                 raise ValueError("three-axis positions require three mrope_sections")
-            if any(int(section) <= 0 for section in self.mrope_sections):
-                raise ValueError("mrope_sections must be positive")
+            if any(
+                isinstance(section, bool) or not isinstance(section, int) or section <= 0
+                for section in self.mrope_sections
+            ):
+                raise ValueError("mrope_sections must be positive integers")
             if sum(map(int, self.mrope_sections)) != INDEX_ROTARY_DIM // 2:
                 raise ValueError("mrope_sections must sum to half of index_rotary_dim")
             if self.mrope_interleaved:
@@ -546,6 +594,8 @@ class _ScratchLayout:
     partial_output_offset: int
     partial_lse_offset: int
     total_nbytes: int
+    # Stringify byte offset so AOTAutograd parses it as a concrete int rather than
+    # promoting it to a SymInt across multi-plan torch.compile traces (mirrors qsa).
     topk_group_ids_offset_key: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -1995,12 +2045,14 @@ def _bind_materialized(
                 ("index_k_norm_weight", index_k_norm_weight),
                 ("rope_cos", rope_cos),
                 ("rope_sin", rope_sin),
-                ("gauge.mu_k_nope", gauge.mu_k_nope),
-                ("gauge.gq_rope", gauge.gq_rope),
-                ("gauge.gk_rope", gauge.gk_rope),
-                ("gauge.GQ_nope", gauge.GQ_nope),
-                ("gauge.GK_nope", gauge.GK_nope),
-                ("gauge.rad128", gauge.rad128),
+                *_gauge_named_tensors(
+                    gauge.mu_k_nope,
+                    gauge.gq_rope,
+                    gauge.gk_rope,
+                    gauge.GQ_nope,
+                    gauge.GK_nope,
+                    gauge.rad128,
+                ),
                 ("tables.lut", tables.lut),
                 ("tables.sub_thresh", tables.sub_thresh),
             )
@@ -2494,42 +2546,95 @@ def _launch_stage2_attention(
     work_rows = int(layout.workspace_q_rows)
     if caps.attention_splits:
         work_rows = min(work_rows, split_row_limit(caps.kv_heads))
-    for start in range(0, rows, work_rows):
-        count = min(work_rows, rows - start)
-        row_slice = slice(start, start + count)
-        block_n, splits = _target_splits(
-            caps, count, split_cta_cap=int(state.config.sparse_gqa_split_cta_cap)
-        )
-        split_output = None
-        split_lse = None
-        if caps.attention_splits or splits > 1:
-            split_output = partial_output_storage[: count * splits].view(
-                count, splits, q_heads, head_dim
+    with torch.cuda.device(caps.device):
+        for start in range(0, rows, work_rows):
+            count = min(work_rows, rows - start)
+            row_slice = slice(start, start + count)
+            block_n, splits = _target_splits(
+                caps, count, split_cta_cap=int(state.config.sparse_gqa_split_cta_cap)
             )
-            split_lse = partial_lse_storage[: count * splits].view(
-                count, splits, q_heads
+            split_output = None
+            split_lse = None
+            if caps.attention_splits or splits > 1:
+                split_output = partial_output_storage[: count * splits].view(
+                    count, splits, q_heads, head_dim
+                )
+                split_lse = partial_lse_storage[: count * splits].view(
+                    count, splits, q_heads
+                )
+            launch_sparse_paged_gqa(
+                query=query[row_slice],
+                key_cache=main_k_cache,
+                value_cache=main_v_cache,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                block_table=main_block_table,
+                request_ids=request_ids[row_slice],
+                selected_positions=selected_positions[row_slice],
+                query_positions=query_positions[row_slice],
+                output=output[row_slice],
+                output_lse=None,
+                partial_output=split_output,
+                partial_lse=split_lse,
+                softmax_scale=1.0 / math.sqrt(head_dim),
+                block_n=block_n,
+                splits=splits,
+                direct_kv_warps=int(state.config.sparse_gqa_direct_kv_warps),
+                _prepared=programs.sparse,
+                key_scales=main_k_scales,
+                value_scales=main_v_scales,
             )
-        launch_sparse_paged_gqa(
-            query=query[row_slice],
-            key_cache=main_k_cache,
-            value_cache=main_v_cache,
-            k_descale=k_descale,
-            v_descale=v_descale,
-            block_table=main_block_table,
-            request_ids=request_ids[row_slice],
-            selected_positions=selected_positions[row_slice],
-            query_positions=query_positions[row_slice],
-            output=output[row_slice],
-            output_lse=None,
-            partial_output=split_output,
-            partial_lse=split_lse,
-            softmax_scale=1.0 / math.sqrt(head_dim),
-            block_n=block_n,
-            splits=splits,
-            direct_kv_warps=int(state.config.sparse_gqa_direct_kv_warps),
-            _prepared=programs.sparse,
-            key_scales=main_k_scales,
-            value_scales=main_v_scales,
+
+
+def _launch_stage1_selector(
+    *,
+    caps: Caps,
+    layout: _ScratchLayout,
+    programs: IsoIndexPrograms,
+    pool,
+    ws,
+    gauge: IsoIndexGauge,
+    q_in: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    safe_pos: torch.Tensor,
+    safe_seq: torch.Tensor,
+    safe_req: torch.Tensor,
+    rope_positions: torch.Tensor,
+    apply_norm_rope: bool,
+    index_q_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    selected_positions_out: torch.Tensor | None,
+    topk_group_ids_out: torch.Tensor,
+) -> None:
+    from . import _cutedsl
+
+    rows = int(q_in.shape[0])
+    common = dict(
+        pool=pool,
+        ws=ws,
+        gauge=gauge,
+        index_query=q_in,
+        comp_block_table=compressed_block_table,
+        query_positions=safe_pos,
+        sequence_lengths=safe_seq,
+        request_ids=safe_req,
+        rope_positions=rope_positions if apply_norm_rope else None,
+        z_param=float(caps.z_param),
+        apply_norm_rope=apply_norm_rope,
+        q_norm_w=index_q_norm_weight if apply_norm_rope else None,
+        rope_cos=rope_cos if apply_norm_rope else None,
+        rope_sin=rope_sin if apply_norm_rope else None,
+        rms_eps=float(caps.rms_norm_eps),
+        programs=programs.cutedsl,
+    )
+    if _use_decode_selector(caps, layout, rows):
+        _cutedsl.select_positions_cutedsl(**common)
+    else:
+        _cutedsl.select_positions_prefill_cutedsl(
+            **common,
+            selected_positions_out=selected_positions_out,
+            out_group_ids_out=topk_group_ids_out,
         )
 
 
@@ -2623,167 +2728,48 @@ def _isoindex_run_impl(
         caps, layout, rows, cache_only=cache_only
     )
 
-    if hero_fused_decode:
-        safe_req, safe_pos, safe_seq, safe_raw = _resolve_sentinel_metadata(
-            rows=rows,
-            max_batch=caps.max_batch,
-            request_ids=request_ids,
-            query_positions=query_positions,
-            sequence_lengths=sequence_lengths,
-            raw_state_slot_ids=raw_state_slot_ids,
-            iso_request_ids=iso_request_ids,
-            iso_query_positions=iso_query_positions,
-            iso_sequence_lengths=iso_sequence_lengths,
-            iso_raw_state_slot_ids=iso_raw_state_slot_ids,
-            scratch=scratch,
-            layout=layout,
-            support=programs.support,
-        )
-        if index_query.is_contiguous() and raw_index_key.is_contiguous():
-            q_in = index_query
-            k_in = raw_index_key
-        else:
-            assert layout.staging_q_offset is not None
-            assert layout.staging_k_offset is not None
-            q_in = _scratch_view(
-                scratch,
-                offset_bytes=layout.staging_q_offset,
-                shape=(rows, INDEX_HEADS, INDEX_HEAD_DIM),
-                dtype=torch.bfloat16,
-            )
-            k_in = _scratch_view(
-                scratch,
-                offset_bytes=layout.staging_k_offset,
-                shape=(rows, INDEX_HEAD_DIM),
-                dtype=torch.bfloat16,
-            )
-            launch_stage_strided_qk(
-                index_query=index_query,
-                raw_index_key=raw_index_key,
-                out_index_query=q_in,
-                out_raw_index_key=k_in,
+    with torch.cuda.device(caps.device):
+        if hero_fused_decode:
+            safe_req, safe_pos, safe_seq, safe_raw = _resolve_sentinel_metadata(
+                rows=rows,
+                max_batch=caps.max_batch,
+                request_ids=request_ids,
+                query_positions=query_positions,
+                sequence_lengths=sequence_lengths,
+                raw_state_slot_ids=raw_state_slot_ids,
+                iso_request_ids=iso_request_ids,
+                iso_query_positions=iso_query_positions,
+                iso_sequence_lengths=iso_sequence_lengths,
+                iso_raw_state_slot_ids=iso_raw_state_slot_ids,
+                scratch=scratch,
+                layout=layout,
                 support=programs.support,
             )
-        _cutedsl.select_positions_cutedsl(
-            pool=pool,
-            ws=ws,
-            gauge=gauge,
-            index_query=q_in,
-            comp_block_table=compressed_block_table,
-            query_positions=safe_pos,
-            sequence_lengths=safe_seq,
-            request_ids=safe_req,
-            rope_positions=rope_positions,
-            raw_index_key=k_in,
-            raw_state_slot_ids=safe_raw,
-            raw_k_ring=raw_k_ring,
-            raw_logical_positions=raw_logical_positions,
-            raw_rope_positions=raw_rope_positions,
-            raw_interval_start_positions=raw_interval_start_positions,
-            is_prefilling=is_prefilling,
-            k_norm_w=index_k_norm_weight,
-            z_param=float(caps.z_param),
-            apply_norm_rope=True,
-            q_norm_w=index_q_norm_weight,
-            rope_cos=rope_cos,
-            rope_sin=rope_sin,
-            rms_eps=float(caps.rms_norm_eps),
-            programs=programs.cutedsl,
-        )
-    else:
-        # Multi-token (prefill/verify/mixed), cache_only, or 3-axis MRoPE path.
-        pack_k = _scratch_view(
-            scratch,
-            offset_bytes=layout.pack_k_offset,
-            shape=(layout.max_pack_groups, INDEX_HEAD_DIM),
-            dtype=torch.bfloat16,
-        )
-        pack_slots = _scratch_view(
-            scratch,
-            offset_bytes=layout.pack_slots_offset,
-            shape=(layout.max_pack_groups,),
-            dtype=torch.int32,
-        )
-        n_slots = launch_extract_completed_groups(
-            raw_index_key=raw_index_key,
-            query_positions=query_positions,
-            rope_positions=rope_positions,
-            request_ids=request_ids,
-            query_start_loc=query_start_loc,
-            raw_state_slot_ids=raw_state_slot_ids,
-            raw_k_ring=raw_k_ring,
-            raw_rope_positions=raw_rope_positions,
-            key_norm_weight=index_k_norm_weight,
-            rope_cos=rope_cos,
-            rope_sin=rope_sin,
-            compressed_block_table=compressed_block_table,
-            out_k=pack_k,
-            out_slot_mapping=pack_slots,
-            max_batch=caps.max_batch,
-            ring_capacity=caps.raw_ring_capacity,
-            position_axes=caps.position_axes,
-            mrope_sections=caps.mrope_sections,
-            mrope_interleaved=caps.mrope_interleaved,
-            rms_norm_eps=caps.rms_norm_eps,
-            collapse_by_4=_use_collapse_by_4(caps),
-            support=programs.support,
-        )
-        _cutedsl.pack_groups_cutedsl(
-            pool=pool,
-            ws=ws,
-            gauge=gauge,
-            k_in=pack_k[:n_slots],
-            slot_mapping=pack_slots[:n_slots],
-            programs=programs.cutedsl,
-        )
-        launch_commit_raw_ring(
-            raw_index_key=raw_index_key,
-            query_positions=query_positions,
-            rope_positions=rope_positions,
-            request_ids=request_ids,
-            query_start_loc=query_start_loc,
-            sequence_lengths=sequence_lengths,
-            is_prefilling=is_prefilling,
-            raw_state_slot_ids=raw_state_slot_ids,
-            raw_k_ring=raw_k_ring,
-            raw_logical_positions=raw_logical_positions,
-            raw_rope_positions=raw_rope_positions,
-            raw_interval_start_positions=raw_interval_start_positions,
-            caps=caps,
-            _prepared=programs.qsa_support,
-        )
-        if cache_only:
-            return
-
-        safe_req, safe_pos, safe_seq, _ = _resolve_sentinel_metadata(
-            rows=rows,
-            max_batch=caps.max_batch,
-            request_ids=request_ids,
-            query_positions=query_positions,
-            sequence_lengths=sequence_lengths,
-            raw_state_slot_ids=None,
-            iso_request_ids=iso_request_ids,
-            iso_query_positions=iso_query_positions,
-            iso_sequence_lengths=iso_sequence_lengths,
-            iso_raw_state_slot_ids=None,
-            scratch=scratch,
-            layout=layout,
-            support=programs.support,
-        )
-        q_in, apply_norm_rope = _prepare_query_input(
-            caps=caps,
-            layout=layout,
-            programs=programs,
-            index_query=index_query,
-            request_ids=request_ids,
-            rope_positions=rope_positions,
-            index_q_norm_weight=index_q_norm_weight,
-            rope_cos=rope_cos,
-            rope_sin=rope_sin,
-            scratch=scratch,
-        )
-
-        if _use_decode_selector(caps, layout, rows):
+            if index_query.is_contiguous() and raw_index_key.is_contiguous():
+                q_in = index_query
+                k_in = raw_index_key
+            else:
+                assert layout.staging_q_offset is not None
+                assert layout.staging_k_offset is not None
+                q_in = _scratch_view(
+                    scratch,
+                    offset_bytes=layout.staging_q_offset,
+                    shape=(rows, INDEX_HEADS, INDEX_HEAD_DIM),
+                    dtype=torch.bfloat16,
+                )
+                k_in = _scratch_view(
+                    scratch,
+                    offset_bytes=layout.staging_k_offset,
+                    shape=(rows, INDEX_HEAD_DIM),
+                    dtype=torch.bfloat16,
+                )
+                launch_stage_strided_qk(
+                    index_query=index_query,
+                    raw_index_key=raw_index_key,
+                    out_index_query=q_in,
+                    out_raw_index_key=k_in,
+                    support=programs.support,
+                )
             _cutedsl.select_positions_cutedsl(
                 pool=pool,
                 ws=ws,
@@ -2793,35 +2779,134 @@ def _isoindex_run_impl(
                 query_positions=safe_pos,
                 sequence_lengths=safe_seq,
                 request_ids=safe_req,
-                rope_positions=rope_positions if apply_norm_rope else None,
+                rope_positions=rope_positions,
+                raw_index_key=k_in,
+                raw_state_slot_ids=safe_raw,
+                raw_k_ring=raw_k_ring,
+                raw_logical_positions=raw_logical_positions,
+                raw_rope_positions=raw_rope_positions,
+                raw_interval_start_positions=raw_interval_start_positions,
+                is_prefilling=is_prefilling,
+                k_norm_w=index_k_norm_weight,
                 z_param=float(caps.z_param),
-                apply_norm_rope=apply_norm_rope,
-                q_norm_w=index_q_norm_weight if apply_norm_rope else None,
-                rope_cos=rope_cos if apply_norm_rope else None,
-                rope_sin=rope_sin if apply_norm_rope else None,
+                apply_norm_rope=True,
+                q_norm_w=index_q_norm_weight,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
                 rms_eps=float(caps.rms_norm_eps),
                 programs=programs.cutedsl,
             )
         else:
-            _cutedsl.select_positions_prefill_cutedsl(
+            # Multi-token (prefill/verify/mixed), cache_only, or 3-axis MRoPE path.
+            pack_k = _scratch_view(
+                scratch,
+                offset_bytes=layout.pack_k_offset,
+                shape=(layout.max_pack_groups, INDEX_HEAD_DIM),
+                dtype=torch.bfloat16,
+            )
+            pack_slots = _scratch_view(
+                scratch,
+                offset_bytes=layout.pack_slots_offset,
+                shape=(layout.max_pack_groups,),
+                dtype=torch.int32,
+            )
+            n_slots = launch_extract_completed_groups(
+                raw_index_key=raw_index_key,
+                query_positions=query_positions,
+                rope_positions=rope_positions,
+                request_ids=request_ids,
+                query_start_loc=query_start_loc,
+                raw_state_slot_ids=raw_state_slot_ids,
+                raw_k_ring=raw_k_ring,
+                raw_rope_positions=raw_rope_positions,
+                key_norm_weight=index_k_norm_weight,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                compressed_block_table=compressed_block_table,
+                out_k=pack_k,
+                out_slot_mapping=pack_slots,
+                max_batch=caps.max_batch,
+                ring_capacity=caps.raw_ring_capacity,
+                position_axes=caps.position_axes,
+                mrope_sections=caps.mrope_sections,
+                mrope_interleaved=caps.mrope_interleaved,
+                rms_norm_eps=caps.rms_norm_eps,
+                collapse_by_4=_use_collapse_by_4(caps),
+                support=programs.support,
+            )
+            _cutedsl.pack_groups_cutedsl(
                 pool=pool,
                 ws=ws,
                 gauge=gauge,
-                index_query=q_in,
-                comp_block_table=compressed_block_table,
-                query_positions=safe_pos,
-                sequence_lengths=safe_seq,
-                selected_positions_out=selected_positions[:rows],
-                out_group_ids_out=topk_group_ids[:rows],
-                request_ids=safe_req,
-                rope_positions=rope_positions if apply_norm_rope else None,
-                z_param=float(caps.z_param),
-                apply_norm_rope=apply_norm_rope,
-                q_norm_w=index_q_norm_weight if apply_norm_rope else None,
-                rope_cos=rope_cos if apply_norm_rope else None,
-                rope_sin=rope_sin if apply_norm_rope else None,
-                rms_eps=float(caps.rms_norm_eps),
+                k_in=pack_k[:n_slots],
+                slot_mapping=pack_slots[:n_slots],
                 programs=programs.cutedsl,
+            )
+            launch_commit_raw_ring(
+                raw_index_key=raw_index_key,
+                query_positions=query_positions,
+                rope_positions=rope_positions,
+                request_ids=request_ids,
+                query_start_loc=query_start_loc,
+                sequence_lengths=sequence_lengths,
+                is_prefilling=is_prefilling,
+                raw_state_slot_ids=raw_state_slot_ids,
+                raw_k_ring=raw_k_ring,
+                raw_logical_positions=raw_logical_positions,
+                raw_rope_positions=raw_rope_positions,
+                raw_interval_start_positions=raw_interval_start_positions,
+                caps=caps,
+                _prepared=programs.qsa_support,
+            )
+            if cache_only:
+                return
+
+            safe_req, safe_pos, safe_seq, _ = _resolve_sentinel_metadata(
+                rows=rows,
+                max_batch=caps.max_batch,
+                request_ids=request_ids,
+                query_positions=query_positions,
+                sequence_lengths=sequence_lengths,
+                raw_state_slot_ids=None,
+                iso_request_ids=iso_request_ids,
+                iso_query_positions=iso_query_positions,
+                iso_sequence_lengths=iso_sequence_lengths,
+                iso_raw_state_slot_ids=None,
+                scratch=scratch,
+                layout=layout,
+                support=programs.support,
+            )
+            q_in, apply_norm_rope = _prepare_query_input(
+                caps=caps,
+                layout=layout,
+                programs=programs,
+                index_query=index_query,
+                request_ids=request_ids,
+                rope_positions=rope_positions,
+                index_q_norm_weight=index_q_norm_weight,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                scratch=scratch,
+            )
+            _launch_stage1_selector(
+                caps=caps,
+                layout=layout,
+                programs=programs,
+                pool=pool,
+                ws=ws,
+                gauge=gauge,
+                q_in=q_in,
+                compressed_block_table=compressed_block_table,
+                safe_pos=safe_pos,
+                safe_seq=safe_seq,
+                safe_req=safe_req,
+                rope_positions=rope_positions,
+                apply_norm_rope=apply_norm_rope,
+                index_q_norm_weight=index_q_norm_weight,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+                selected_positions_out=selected_positions[:rows],
+                topk_group_ids_out=topk_group_ids[:rows],
             )
 
     if selection_only or query is None:
@@ -3144,8 +3229,6 @@ def _isoindex_select_groups_op(
     iso_query_positions: torch.Tensor | None = None,
     iso_sequence_lengths: torch.Tensor | None = None,
 ) -> None:
-    from . import _cutedsl
-
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.isoindex", index_query.device
     )
@@ -3210,34 +3293,6 @@ def _isoindex_select_groups_op(
         iso_sequence_lengths=iso_sequence_lengths,
     )
 
-    safe_req, safe_pos, safe_seq, _ = _resolve_sentinel_metadata(
-        rows=rows,
-        max_batch=caps.max_batch,
-        request_ids=request_ids,
-        query_positions=query_positions,
-        sequence_lengths=sequence_lengths,
-        raw_state_slot_ids=None,
-        iso_request_ids=iso_request_ids,
-        iso_query_positions=iso_query_positions,
-        iso_sequence_lengths=iso_sequence_lengths,
-        iso_raw_state_slot_ids=None,
-        scratch=scratch,
-        layout=layout,
-        support=state.programs.support,
-    )
-    q_in, apply_norm_rope = _prepare_query_input(
-        caps=caps,
-        layout=layout,
-        programs=state.programs,
-        index_query=index_query,
-        request_ids=request_ids,
-        rope_positions=rope_positions,
-        index_q_norm_weight=index_q_norm_weight,
-        rope_cos=rope_cos,
-        rope_sin=rope_sin,
-        scratch=scratch,
-    )
-
     gauge = IsoIndexGauge.from_validated(
         mu_k_nope=gauge_mu_k_nope,
         gq_rope=gauge_gq_rope,
@@ -3264,47 +3319,54 @@ def _isoindex_select_groups_op(
         tables_sub_thresh=tables_sub_thresh,
     )
 
-    if _use_decode_selector(caps, layout, rows):
-        _cutedsl.select_positions_cutedsl(
+    with torch.cuda.device(caps.device):
+        safe_req, safe_pos, safe_seq, _ = _resolve_sentinel_metadata(
+            rows=rows,
+            max_batch=caps.max_batch,
+            request_ids=request_ids,
+            query_positions=query_positions,
+            sequence_lengths=sequence_lengths,
+            raw_state_slot_ids=None,
+            iso_request_ids=iso_request_ids,
+            iso_query_positions=iso_query_positions,
+            iso_sequence_lengths=iso_sequence_lengths,
+            iso_raw_state_slot_ids=None,
+            scratch=scratch,
+            layout=layout,
+            support=state.programs.support,
+        )
+        q_in, apply_norm_rope = _prepare_query_input(
+            caps=caps,
+            layout=layout,
+            programs=state.programs,
+            index_query=index_query,
+            request_ids=request_ids,
+            rope_positions=rope_positions,
+            index_q_norm_weight=index_q_norm_weight,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            scratch=scratch,
+        )
+        _launch_stage1_selector(
+            caps=caps,
+            layout=layout,
+            programs=state.programs,
             pool=pool,
             ws=ws,
             gauge=gauge,
-            index_query=q_in,
-            comp_block_table=compressed_block_table,
-            query_positions=safe_pos,
-            sequence_lengths=safe_seq,
-            request_ids=safe_req,
-            rope_positions=rope_positions if apply_norm_rope else None,
-            z_param=float(caps.z_param),
+            q_in=q_in,
+            compressed_block_table=compressed_block_table,
+            safe_pos=safe_pos,
+            safe_seq=safe_seq,
+            safe_req=safe_req,
+            rope_positions=rope_positions,
             apply_norm_rope=apply_norm_rope,
-            q_norm_w=index_q_norm_weight if apply_norm_rope else None,
-            rope_cos=rope_cos if apply_norm_rope else None,
-            rope_sin=rope_sin if apply_norm_rope else None,
-            rms_eps=float(caps.rms_norm_eps),
-            programs=state.programs.cutedsl,
+            index_q_norm_weight=index_q_norm_weight,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            selected_positions_out=None,
+            topk_group_ids_out=topk_group_ids[:rows],
         )
-        return
-
-    _cutedsl.select_positions_prefill_cutedsl(
-        pool=pool,
-        ws=ws,
-        gauge=gauge,
-        index_query=q_in,
-        comp_block_table=compressed_block_table,
-        query_positions=safe_pos,
-        sequence_lengths=safe_seq,
-        selected_positions_out=None,
-        out_group_ids_out=topk_group_ids[:rows],
-        request_ids=safe_req,
-        rope_positions=rope_positions if apply_norm_rope else None,
-        z_param=float(caps.z_param),
-        apply_norm_rope=apply_norm_rope,
-        q_norm_w=index_q_norm_weight if apply_norm_rope else None,
-        rope_cos=rope_cos if apply_norm_rope else None,
-        rope_sin=rope_sin if apply_norm_rope else None,
-        rms_eps=float(caps.rms_norm_eps),
-        programs=state.programs.cutedsl,
-    )
 
 
 @_isoindex_select_groups_op.register_fake

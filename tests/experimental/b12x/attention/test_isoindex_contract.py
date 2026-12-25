@@ -519,7 +519,7 @@ def test_is_supported_gating_and_meta_requires(monkeypatch):
     monkeypatch.setattr(gating, "get_compute_capability", lambda dev=None: (12, 1))
     assert isoindex.is_supported("cuda:0") is True
 
-    for unsupported_cc in (None, (8, 0), (8, 9), (9, 0), (10, 0)):
+    for unsupported_cc in (None, (8, 0), (8, 9), (9, 0), (10, 0), (10, 3), (10, 7), (11, 0), (12, 2)):
         monkeypatch.setattr(
             gating,
             "get_compute_capability",
@@ -527,6 +527,14 @@ def test_is_supported_gating_and_meta_requires(monkeypatch):
         )
         assert isoindex.is_supported(None) is False
         assert isoindex.is_supported("cuda:0") is False
+
+    # Missing Triton or CUTLASS DSL fails closed even on SM120.
+    monkeypatch.setattr(gating, "get_compute_capability", lambda dev=None: (12, 0))
+    monkeypatch.setattr(gating, "has_triton", lambda: False)
+    assert isoindex.is_supported("cuda:0") is False
+    monkeypatch.setattr(gating, "has_triton", lambda: True)
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda *a, **kw: False)
+    assert isoindex.is_supported("cuda:0") is False
 
 
 def test_gauges_validation_edge_cases(tmp_path: Path):
@@ -609,6 +617,14 @@ def test_gauges_validation_edge_cases(tmp_path: Path):
         load_gauges(empty_st)
     with pytest.raises(ValueError, match="no per-layer"):
         load_moments(empty_st)
+
+    # NaN entries in GQ_nope/GK_nope fail closed in load_gauges (NaN symmetry error).
+    nan_payload = {0: {k: v.clone() for k, v in g0.as_dict().items()}}
+    nan_payload[0]["GQ_nope"][0, 1] = float("nan")
+    nan_path = tmp_path / "nan_gauge.pt"
+    torch.save(nan_payload, nan_path)
+    with pytest.raises(ValueError, match="not symmetric"):
+        load_gauges(nan_path, expected_layers=[0])
 
     # .pt files containing top-level metadata alongside gauges/moments load cleanly.
     pt_g = tmp_path / "wrapped_gauges.pt"
@@ -813,6 +829,122 @@ def test_catalog_registration_and_query_validation_parity():
     ):
         with pytest.raises(ValueError):
             TUNING.validate_query(replace(base_query, **bad_kwargs), None)
+
+    # Booleans must be rejected for integer geometry fields and eps across Caps & TUNING.
+    for bad_bool in (
+        {"position_axes": True},
+        {"max_batch": True},
+        {"lsb_bits": True},
+        {"mrope_interleaved": 1},
+    ):
+        with pytest.raises(TypeError):
+            TUNING.validate_query(replace(base_query, **bad_bool), None)
+        with pytest.raises(TypeError):
+            _make_caps(**bad_bool)
+    with pytest.raises(ValueError, match="rms_norm_eps"):
+        _make_caps(rms_norm_eps=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mrope_sections"):
+        _make_caps(position_axes=3, mrope_sections=(True, 11, 20))  # type: ignore[arg-type]
+
+
+def test_cutedsl_host_wrapper_capacity_guards():
+    pytest.importorskip("cutlass")
+    from b12x.attention.isoindex import _cutedsl
+
+    dev = torch.device("cpu")
+    pool = _cutedsl.IsoIndexPoolView(
+        num_pages=2,
+        lsb_bits=4,
+        device=dev,
+        msb_u8=torch.zeros((2, 32, 32), dtype=torch.uint8),
+        msb_u32=torch.zeros((2, 32, 8), dtype=torch.int32),
+        lsb_u8=torch.zeros((2, 32, 64), dtype=torch.uint8),
+        lsb_u32=torch.zeros((2, 32, 16), dtype=torch.int32),
+        scale_s2=torch.ones((2, 32), dtype=torch.float16),
+    )
+    ws = _cutedsl.IsoIndexWorkspaceView(
+        max_batch=2,
+        max_groups=64,
+        lsb_bits=4,
+        max_batch_groups=64,
+        device=dev,
+        q_tilde=torch.zeros((2, 4, 128)),
+        q_fp8=torch.zeros((2, 4, 128), dtype=torch.uint8),
+        q_fp8_u32=torch.zeros((2, 4, 32), dtype=torch.int32),
+        q_meta=torch.zeros((2, 28)),
+        hist_L=torch.zeros((2, 1024), dtype=torch.int32),
+        hist_U=torch.zeros((2, 1024), dtype=torch.int32),
+        lu_scratch=torch.zeros((64,), dtype=torch.int32),
+        thresh=torch.zeros((2, 2)),
+        surv_ids=torch.zeros((64,), dtype=torch.int32),
+        cand_ids=torch.zeros((64,), dtype=torch.int32),
+        cand_scores=torch.zeros((64,)),
+        counters=torch.zeros((2, 2), dtype=torch.int32),
+        out_group_ids=torch.zeros((1, 512), dtype=torch.int32),
+        selected_positions=None,
+        lut=torch.zeros((64,)),
+        sub_thresh=torch.zeros((4, 15)),
+    )
+    gauge = build_identity_gauge("cpu")
+
+    with pytest.raises(ValueError, match="k_in rows"):
+        _cutedsl.pack_groups_cutedsl(
+            pool=pool,
+            ws=ws,
+            gauge=gauge,
+            k_in=torch.zeros((1, 128), dtype=torch.bfloat16),
+            slot_mapping=torch.zeros((2,), dtype=torch.int32),
+        )
+
+    common = dict(
+        pool=pool,
+        ws=ws,
+        gauge=gauge,
+        comp_block_table=torch.zeros((2, 2), dtype=torch.int32),
+        query_positions=torch.zeros((3,), dtype=torch.int64),
+        sequence_lengths=torch.zeros((3,), dtype=torch.int32),
+        request_ids=torch.zeros((3,), dtype=torch.int64),
+    )
+    with pytest.raises(ValueError, match="exceeds workspace max_batch"):
+        _cutedsl.select_positions_cutedsl(
+            **common,
+            index_query=torch.zeros((3, 4, 128), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="max_batch_groups"):
+        _cutedsl.select_positions_cutedsl(
+            **common,
+            index_query=torch.zeros((2, 4, 128), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="selected_positions capacity"):
+        _cutedsl.select_positions_prefill_cutedsl(
+            **common,
+            index_query=torch.zeros((2, 4, 128), dtype=torch.bfloat16),
+            selected_positions_out=torch.zeros((1, 2051), dtype=torch.int32),
+            out_group_ids_out=torch.zeros((2, 512), dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="out_group_ids capacity"):
+        _cutedsl.select_positions_prefill_cutedsl(
+            **common,
+            index_query=torch.zeros((2, 4, 128), dtype=torch.bfloat16),
+            selected_positions_out=None,
+            out_group_ids_out=torch.zeros((1, 512), dtype=torch.int32),
+        )
+    with pytest.raises(ValueError, match="q_blk must be positive"):
+        _cutedsl.select_positions_prefill_cutedsl(
+            **common,
+            index_query=torch.zeros((1, 4, 128), dtype=torch.bfloat16),
+            selected_positions_out=None,
+            out_group_ids_out=torch.zeros((1, 512), dtype=torch.int32),
+            q_blk=0,
+            programs={
+                "prep": None,
+                "pass1_quad": None,
+                "hist_thresh": None,
+                "filter_vec4": None,
+                "refine_nc": None,
+                "topk_expand": None,
+            },
+        )
 
 
 def test_bridge_launch_support_fails_closed_on_missing_prepared_key():

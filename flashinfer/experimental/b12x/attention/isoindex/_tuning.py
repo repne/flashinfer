@@ -77,38 +77,12 @@ class IsoIndexQuery:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "q_dtype": self.q_dtype,
-            "kv_dtype": self.kv_dtype,
-            "q_heads": self.q_heads,
-            "kv_heads": self.kv_heads,
-            "head_dim": self.head_dim,
-            "index_heads": self.index_heads,
-            "index_kv_heads": self.index_kv_heads,
-            "index_head_dim": self.index_head_dim,
-            "index_rotary_dim": self.index_rotary_dim,
-            "main_page_size": self.main_page_size,
-            "max_batch": self.max_batch,
-            "max_q_rows": self.max_q_rows,
-            "max_seq_len": self.max_seq_len,
-            "max_speculative_tokens": self.max_speculative_tokens,
-            "compress_ratio": self.compress_ratio,
-            "budget": self.budget,
-            "position_axes": self.position_axes,
-            "mrope_interleaved": self.mrope_interleaved,
-            "max_raw_state_slots": self.max_raw_state_slots,
-            "num_main_cache_pages": self.num_main_cache_pages,
-            "num_compressed_cache_pages": self.num_compressed_cache_pages,
-            "compressed_page_size": self.compressed_page_size,
-            "mrope_sections": self.mrope_sections,
-            "rms_norm_eps": self.rms_norm_eps,
-            "lsb_bits": self.lsb_bits,
-            "z_param": self.z_param,
-            "single_token_per_request": self.single_token_per_request,
-            "attention_splits": self.attention_splits,
-            "score_workspace_bytes": self.score_workspace_bytes,
-            "selected_forward_fp8": self.selected_forward_fp8,
-            "abi": self.abi,
-            "autotune_effort": self.autotune_effort.value,
+            name: (
+                self.autotune_effort.value
+                if name == "autotune_effort"
+                else getattr(self, name)
+            )
+            for name in self.__dataclass_fields__
         }
 
     def program_payload(self) -> dict[str, object]:
@@ -193,6 +167,31 @@ def _validate_query(
         raise ValueError(
             "IsoIndex requires BF16, FP8 E4M3, nvfp4_4o6k, or nvfp4_4o6kv KV storage"
         )
+    for int_field in (
+        "q_heads",
+        "kv_heads",
+        "head_dim",
+        "index_heads",
+        "index_kv_heads",
+        "index_head_dim",
+        "index_rotary_dim",
+        "main_page_size",
+        "max_batch",
+        "max_q_rows",
+        "max_seq_len",
+        "max_speculative_tokens",
+        "compress_ratio",
+        "budget",
+        "position_axes",
+        "max_raw_state_slots",
+        "num_main_cache_pages",
+        "num_compressed_cache_pages",
+        "compressed_page_size",
+        "lsb_bits",
+    ):
+        value = getattr(query, int_field)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"IsoIndex {int_field} must be an integer")
     if query.lsb_bits not in (2, 4):
         raise ValueError(f"IsoIndex lsb_bits must be 2 or 4, got {query.lsb_bits}")
     if (
@@ -204,6 +203,8 @@ def _validate_query(
         raise ValueError("IsoIndex z_param must be a finite positive float")
     if not isinstance(query.single_token_per_request, bool):
         raise TypeError("IsoIndex single_token_per_request must be a bool")
+    if not isinstance(query.mrope_interleaved, bool):
+        raise TypeError("IsoIndex mrope_interleaved must be a bool")
     if (
         query.head_dim != 256
         or query.index_head_dim != 128

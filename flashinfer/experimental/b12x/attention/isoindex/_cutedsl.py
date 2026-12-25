@@ -2798,6 +2798,10 @@ def _compile_cached(
         or not isinstance(compiled, DeferredCuTeKernel)
         or compiled._resolved is not None
     ):
+        if not planning() and isinstance(compiled, DeferredCuTeKernel):
+            compiled = compiled._resolved
+            with _CACHE_LOCK:
+                _COMPILED_CACHE[cache_key] = compiled
         for program in program_keys(compiled):
             record_program(program, compiled)
         return compiled
@@ -2820,13 +2824,11 @@ def _compile_cached(
 
 
 def _get_pack_kernel(device_idx: int, lsb_bits: int):
-    d_f32, d_bf16, d_f16, d_i32, _, _, d_u8 = (
+    d_f32, d_bf16, d_f16, d_i32, d_u8 = (
         _fake_ptr(Float32),
         _fake_ptr(BFloat16),
         _fake_ptr(Float16),
         _fake_ptr(Int32),
-        _fake_ptr(Int64),
-        _fake_ptr(Uint32),
         _fake_ptr(Uint8),
     )
     return _compile_cached(
@@ -3167,6 +3169,10 @@ def pack_groups_cutedsl(
     n_groups = int(slot_mapping.shape[0])
     if n_groups == 0:
         return
+    if int(k_in.shape[0]) < n_groups:
+        raise ValueError(
+            f"k_in rows ({k_in.shape[0]}) < slot_mapping entries ({n_groups})"
+        )
     dev_idx = _device_index(pool.device)
     k_pack = (
         programs["pack"]
@@ -3225,6 +3231,23 @@ def select_positions_cutedsl(
     write_sel = ws.selected_positions is not None
     if B <= 0:
         return ws.selected_positions[:0] if write_sel else ws.out_group_ids[:0]
+    if B > ws.max_batch:
+        raise ValueError(
+            f"query batch ({B}) exceeds workspace max_batch ({ws.max_batch})"
+        )
+    if B * ws.max_groups > ws.max_batch_groups:
+        raise ValueError(
+            f"query batch * max_groups ({B * ws.max_groups}) exceeds workspace "
+            f"max_batch_groups ({ws.max_batch_groups})"
+        )
+    if write_sel and int(ws.selected_positions.shape[0]) < B:
+        raise ValueError(
+            f"selected_positions capacity ({ws.selected_positions.shape[0]}) < query rows ({B})"
+        )
+    if int(ws.out_group_ids.shape[0]) < B:
+        raise ValueError(
+            f"out_group_ids capacity ({ws.out_group_ids.shape[0]}) < query rows ({B})"
+        )
     dev_idx = _device_index(pool.device)
     has_commit = raw_index_key is not None
 
@@ -3448,6 +3471,10 @@ def select_positions_prefill_cutedsl(
     outg_tensor = out_group_ids_out if out_group_ids_out is not None else ws.out_group_ids
     if T_q <= 0:
         return selected_positions_out if write_sel else outg_tensor[:0]
+    if write_sel and int(selected_positions_out.shape[0]) < T_q:
+        raise ValueError(
+            f"selected_positions capacity ({selected_positions_out.shape[0]}) < query rows ({T_q})"
+        )
     if not write_sel and int(outg_tensor.shape[0]) < T_q:
         raise ValueError(
             f"out_group_ids capacity ({outg_tensor.shape[0]}) < query rows ({T_q})"
@@ -3483,6 +3510,10 @@ def select_positions_prefill_cutedsl(
         if int(q_blk) <= 0:
             raise ValueError(f"q_blk must be positive, got {q_blk}")
         q_blk = min(int(q_blk), max_q_fit)
+    if int(outg_tensor.shape[0]) < min(T_q, q_blk):
+        raise ValueError(
+            f"out_group_ids capacity ({outg_tensor.shape[0]}) < prefill chunk ({min(T_q, q_blk)})"
+        )
 
     p_qw = _ptr(q_norm_w, Float32) if q_norm_w is not None else _fake_ptr(Float32)
     p_rc = _ptr(rope_cos, Float32) if rope_cos is not None else _fake_ptr(Float32)
