@@ -619,16 +619,12 @@ def _use_collapse_by_4(caps: Caps) -> bool:
     return int(caps.max_batch) == 1 and int(caps.max_speculative_tokens) == 0
 
 
-def _use_decode_selector(
-    caps: Caps, layout: _ScratchLayout, rows: int
-) -> bool:
-    del caps, layout
+def _use_decode_selector(rows: int) -> bool:
     return int(rows) <= _DECODE_DIRECT_ROW_CAP
 
 
 def _is_hero_fused_decode(
     caps: Caps,
-    layout: _ScratchLayout,
     rows: int,
     *,
     cache_only: bool,
@@ -637,7 +633,7 @@ def _is_hero_fused_decode(
         not cache_only
         and bool(caps.single_token_per_request)
         and int(caps.position_axes) == 1
-        and _use_decode_selector(caps, layout, rows)
+        and _use_decode_selector(rows)
     )
 
 
@@ -655,10 +651,8 @@ def _target_splits(caps: Caps, rows: int, *, split_cta_cap: int = 0) -> tuple[in
 def _scratch_layout(
     caps: Caps,
     *,
-    abi: FrozenMapping | None = None,
     split_cta_cap: int = 0,
 ) -> _ScratchLayout:
-    del abi
     max_q_rows = int(caps.max_q_rows)
     max_groups = int(caps.max_groups)
     default_budget = (
@@ -675,20 +669,15 @@ def _scratch_layout(
     if full_bytes <= budget_bytes or float(caps.z_param) > _MAX_CAPPED_Z_PARAM:
         # Four 4-byte arrays (lu_scratch, surv_ids, cand_ids, cand_scores) = 16 B/entry.
         max_cands_per_row = max_groups
-        max_batch_groups = min(
-            max_q_rows * max_groups,
-            max(max_groups, budget_bytes // 16),
-        )
-        max_cand_entries = max_batch_groups
     else:
         # Cap per-row candidate arrays at 32,768 (64x the 512 budget; uncapped through 128K
         # context and >=12.5% survivor capacity at 1M) so lu_scratch (4 B/entry) fits ~3x
         # more query rows per slice within the same scratch budget.
         max_cands_per_row = min(max_groups, _MAX_CANDS_PER_ROW_CAP)
-        bytes_per_row = max_groups * 4 + max_cands_per_row * 12
-        rows_fit = min(max_q_rows, max(1, budget_bytes // bytes_per_row))
-        max_batch_groups = rows_fit * max_groups
-        max_cand_entries = rows_fit * max_cands_per_row
+    bytes_per_row = max_groups * 4 + max_cands_per_row * 12
+    rows_fit = min(max_q_rows, max(1, budget_bytes // bytes_per_row))
+    max_batch_groups = rows_fit * max_groups
+    max_cand_entries = rows_fit * max_cands_per_row
     workspace_q_rows = min(max_q_rows, _PREFILL_WORKSPACE_MAX_ROWS)
     max_pack_groups = (
         math.ceil(max_q_rows / COMPRESS_RATIO)
@@ -719,7 +708,7 @@ def _scratch_layout(
     surv_ids_offset = alloc(max_cand_entries * 4)
     cand_ids_offset = alloc(max_cand_entries * 4)
     cand_scores_offset = alloc(max_cand_entries * 4)
-    counters_offset = alloc(workspace_q_rows * 2 * 4)
+    counters_offset = alloc(workspace_q_rows * 3 * 4)
 
     staging_q_offset = (
         alloc(max_q_rows * INDEX_HEADS * INDEX_HEAD_DIM * 2) if need_staging_q else None
@@ -1132,7 +1121,7 @@ def _materialize(
     caps: Caps, abi: FrozenMapping, config: IsoIndexConfig
 ) -> _MaterializedPlan:
     layout = _scratch_layout(
-        caps, abi=abi, split_cta_cap=config.sparse_gqa_split_cta_cap
+        caps, split_cta_cap=config.sparse_gqa_split_cta_cap
     )
     return _MaterializedPlan(
         caps=caps,
@@ -1265,7 +1254,7 @@ def _make_ws_facade(
         counters=_scratch_view(
             scratch,
             offset_bytes=layout.counters_offset,
-            shape=(ws_rows, 2),
+            shape=(ws_rows, 3),
             dtype=torch.int32,
         ),
         out_group_ids=(
@@ -1518,7 +1507,7 @@ def compile_isoindex(
                     _prepared=qsa_support,
                 )
 
-        include_prefill = not _use_decode_selector(caps, layout, int(caps.max_q_rows))
+        include_prefill = not _use_decode_selector(int(caps.max_q_rows))
         cutedsl = compile_cutedsl_kernels(
             int(ordinal),
             lsb_bits=caps.lsb_bits,
@@ -2238,27 +2227,13 @@ def _check_run_aliases(
     query_start_loc: torch.Tensor,
     num_accepted_tokens: torch.Tensor,
     is_prefilling: torch.Tensor,
-    main_k_cache: torch.Tensor,
-    main_v_cache: torch.Tensor,
-    k_descale: torch.Tensor | None,
-    v_descale: torch.Tensor | None,
-    main_k_scales: torch.Tensor | None,
-    main_v_scales: torch.Tensor | None,
-    main_block_table: torch.Tensor,
-    compressed_block_table: torch.Tensor,
-    raw_state_slot_ids: torch.Tensor,
-    index_q_norm_weight: torch.Tensor,
-    index_k_norm_weight: torch.Tensor,
-    rope_cos: torch.Tensor,
-    rope_sin: torch.Tensor,
-    gauge_tensors: tuple[tuple[str, torch.Tensor], ...],
-    tables_lut: torch.Tensor,
-    tables_sub_thresh: torch.Tensor,
     iso_request_ids: torch.Tensor | None,
     iso_query_positions: torch.Tensor | None,
     iso_sequence_lengths: torch.Tensor | None,
     iso_raw_state_slot_ids: torch.Tensor | None,
 ) -> None:
+    # Bound read-only operands are validated against mutable buffers in bind();
+    # runtime calls only need to check mutable pairs and dynamic read-only inputs.
     _require_mutation_alias_contract(
         mutable=(
             ("scratch", scratch),
@@ -2285,22 +2260,6 @@ def _check_run_aliases(
                 ("query_start_loc", query_start_loc),
                 ("num_accepted_tokens", num_accepted_tokens),
                 ("is_prefilling", is_prefilling),
-                ("main_k_cache", main_k_cache),
-                ("main_v_cache", main_v_cache),
-                ("k_descale", k_descale),
-                ("v_descale", v_descale),
-                ("main_k_scales", main_k_scales),
-                ("main_v_scales", main_v_scales),
-                ("main_block_table", main_block_table),
-                ("compressed_block_table", compressed_block_table),
-                ("raw_state_slot_ids", raw_state_slot_ids),
-                ("index_q_norm_weight", index_q_norm_weight),
-                ("index_k_norm_weight", index_k_norm_weight),
-                ("rope_cos", rope_cos),
-                ("rope_sin", rope_sin),
-                *gauge_tensors,
-                ("tables.lut", tables_lut),
-                ("tables.sub_thresh", tables_sub_thresh),
                 ("iso_request_ids", iso_request_ids),
                 ("iso_query_positions", iso_query_positions),
                 ("iso_sequence_lengths", iso_sequence_lengths),
@@ -2319,16 +2278,6 @@ def _check_select_groups_aliases(
     query_positions: torch.Tensor,
     rope_positions: torch.Tensor,
     sequence_lengths: torch.Tensor,
-    isoindex_msb: torch.Tensor,
-    isoindex_lsb: torch.Tensor,
-    isoindex_scale: torch.Tensor,
-    compressed_block_table: torch.Tensor,
-    index_q_norm_weight: torch.Tensor,
-    rope_cos: torch.Tensor,
-    rope_sin: torch.Tensor,
-    gauge_tensors: tuple[tuple[str, torch.Tensor], ...],
-    tables_lut: torch.Tensor,
-    tables_sub_thresh: torch.Tensor,
     iso_request_ids: torch.Tensor | None,
     iso_query_positions: torch.Tensor | None,
     iso_sequence_lengths: torch.Tensor | None,
@@ -2343,16 +2292,6 @@ def _check_select_groups_aliases(
                 ("query_positions", query_positions),
                 ("rope_positions", rope_positions),
                 ("sequence_lengths", sequence_lengths),
-                ("isoindex_msb", isoindex_msb),
-                ("isoindex_lsb", isoindex_lsb),
-                ("isoindex_scale", isoindex_scale),
-                ("compressed_block_table", compressed_block_table),
-                ("index_q_norm_weight", index_q_norm_weight),
-                ("rope_cos", rope_cos),
-                ("rope_sin", rope_sin),
-                *gauge_tensors,
-                ("tables.lut", tables_lut),
-                ("tables.sub_thresh", tables_sub_thresh),
                 ("iso_request_ids", iso_request_ids),
                 ("iso_query_positions", iso_query_positions),
                 ("iso_sequence_lengths", iso_sequence_lengths),
@@ -2369,33 +2308,13 @@ def _check_attention_aliases(
     query: torch.Tensor,
     request_ids: torch.Tensor,
     query_positions: torch.Tensor,
-    main_k_cache: torch.Tensor,
-    main_v_cache: torch.Tensor,
-    k_descale: torch.Tensor | None,
-    v_descale: torch.Tensor | None,
-    main_k_scales: torch.Tensor | None,
-    main_v_scales: torch.Tensor | None,
-    main_block_table: torch.Tensor,
-    selected_positions: torch.Tensor,
 ) -> None:
     _require_mutation_alias_contract(
         mutable=(("scratch", scratch), ("output", output)),
-        read_only=tuple(
-            (name, tensor)
-            for name, tensor in (
-                ("query", query),
-                ("request_ids", request_ids),
-                ("query_positions", query_positions),
-                ("main_k_cache", main_k_cache),
-                ("main_v_cache", main_v_cache),
-                ("k_descale", k_descale),
-                ("v_descale", v_descale),
-                ("main_k_scales", main_k_scales),
-                ("main_v_scales", main_v_scales),
-                ("main_block_table", main_block_table),
-                ("selected_positions", selected_positions),
-            )
-            if tensor is not None
+        read_only=(
+            ("query", query),
+            ("request_ids", request_ids),
+            ("query_positions", query_positions),
         ),
     )
 
@@ -2556,7 +2475,6 @@ def _launch_stage2_attention(
 def _launch_stage1_selector(
     *,
     caps: Caps,
-    layout: _ScratchLayout,
     programs: IsoIndexPrograms,
     pool,
     ws,
@@ -2600,7 +2518,7 @@ def _launch_stage1_selector(
         return_scores=bool(return_scores),
         programs=programs.cutedsl,
     )
-    if _use_decode_selector(caps, layout, rows):
+    if _use_decode_selector(rows):
         _cutedsl.select_positions_cutedsl(**common)
     else:
         _cutedsl.select_positions_prefill_cutedsl(
@@ -2696,7 +2614,7 @@ def _isoindex_run_impl(
     )
 
     hero_fused_decode = _is_hero_fused_decode(
-        caps, layout, rows, cache_only=cache_only
+        caps, rows, cache_only=cache_only
     )
 
     with torch.cuda.device(caps.device):
@@ -2836,7 +2754,6 @@ def _isoindex_run_impl(
             )
             _launch_stage1_selector(
                 caps=caps,
-                layout=layout,
                 programs=programs,
                 pool=pool,
                 ws=ws,
@@ -2889,6 +2806,176 @@ _ISOINDEX_MUTATED_ARGUMENTS = (
     "output",
     "selected_positions",
 )
+
+
+def _validated_isoindex_run(
+    *,
+    state: _MaterializedPlan,
+    programs: IsoIndexPrograms,
+    query: torch.Tensor,
+    index_query: torch.Tensor,
+    raw_index_key: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+    is_prefilling: torch.Tensor,
+    scratch: torch.Tensor,
+    main_k_cache: torch.Tensor,
+    main_v_cache: torch.Tensor,
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
+    main_block_table: torch.Tensor,
+    isoindex_msb: torch.Tensor,
+    isoindex_lsb: torch.Tensor,
+    isoindex_scale: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    raw_k_ring: torch.Tensor,
+    raw_logical_positions: torch.Tensor,
+    raw_rope_positions: torch.Tensor,
+    raw_interval_start_positions: torch.Tensor,
+    raw_state_slot_ids: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    index_k_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    gauge_mu_k_nope: torch.Tensor,
+    gauge_gq_rope: torch.Tensor,
+    gauge_gk_rope: torch.Tensor,
+    gauge_GQ_nope: torch.Tensor,
+    gauge_GK_nope: torch.Tensor,
+    gauge_rad128: torch.Tensor,
+    tables_lut: torch.Tensor,
+    tables_sub_thresh: torch.Tensor,
+    output: torch.Tensor,
+    selected_positions: torch.Tensor,
+    selection_only: bool,
+    cache_only: bool = False,
+    main_k_scales: torch.Tensor | None = None,
+    main_v_scales: torch.Tensor | None = None,
+    iso_request_ids: torch.Tensor | None = None,
+    iso_query_positions: torch.Tensor | None = None,
+    iso_sequence_lengths: torch.Tensor | None = None,
+    iso_raw_state_slot_ids: torch.Tensor | None = None,
+) -> None:
+    rows = int(index_query.shape[0])
+    _validate_sentinel_overrides(
+        rows=rows,
+        max_batch=state.caps.max_batch,
+        device=state.caps.device,
+        require_raw_slots=_is_hero_fused_decode(
+            state.caps, rows, cache_only=cache_only
+        ),
+        iso_request_ids=iso_request_ids,
+        iso_query_positions=iso_query_positions,
+        iso_sequence_lengths=iso_sequence_lengths,
+        iso_raw_state_slot_ids=iso_raw_state_slot_ids,
+    )
+    _require_runtime_abi(
+        state.abi,
+        state.caps,
+        request_ids=request_ids,
+        rope_positions=rope_positions,
+        index_query=index_query,
+        raw_index_key=raw_index_key,
+        main_k_cache=main_k_cache,
+        main_v_cache=main_v_cache,
+        main_block_table=main_block_table,
+        isoindex_msb=isoindex_msb,
+        isoindex_lsb=isoindex_lsb,
+        isoindex_scale=isoindex_scale,
+        compressed_block_table=compressed_block_table,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
+        raw_k_ring=raw_k_ring,
+        raw_logical_positions=raw_logical_positions,
+        raw_rope_positions=raw_rope_positions,
+        raw_interval_start_positions=raw_interval_start_positions,
+        raw_state_slot_ids=raw_state_slot_ids,
+        index_q_norm_weight=index_q_norm_weight,
+        index_k_norm_weight=index_k_norm_weight,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+    )
+    _check_run_aliases(
+        scratch=scratch,
+        isoindex_msb=isoindex_msb,
+        isoindex_lsb=isoindex_lsb,
+        isoindex_scale=isoindex_scale,
+        raw_k_ring=raw_k_ring,
+        raw_logical_positions=raw_logical_positions,
+        raw_rope_positions=raw_rope_positions,
+        raw_interval_start_positions=raw_interval_start_positions,
+        output=output,
+        selected_positions=selected_positions,
+        query=query,
+        index_query=index_query,
+        raw_index_key=raw_index_key,
+        request_ids=request_ids,
+        query_positions=query_positions,
+        rope_positions=rope_positions,
+        sequence_lengths=sequence_lengths,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted_tokens,
+        is_prefilling=is_prefilling,
+        iso_request_ids=iso_request_ids,
+        iso_query_positions=iso_query_positions,
+        iso_sequence_lengths=iso_sequence_lengths,
+        iso_raw_state_slot_ids=iso_raw_state_slot_ids,
+    )
+    _isoindex_run_impl(
+        state=state,
+        programs=programs,
+        query=None if selection_only else query,
+        index_query=index_query,
+        raw_index_key=raw_index_key,
+        request_ids=request_ids,
+        query_positions=query_positions,
+        rope_positions=rope_positions,
+        sequence_lengths=sequence_lengths,
+        query_start_loc=query_start_loc,
+        num_accepted_tokens=num_accepted_tokens,
+        is_prefilling=is_prefilling,
+        scratch=scratch,
+        main_k_cache=main_k_cache,
+        main_v_cache=main_v_cache,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        main_block_table=main_block_table,
+        isoindex_msb=isoindex_msb,
+        isoindex_lsb=isoindex_lsb,
+        isoindex_scale=isoindex_scale,
+        compressed_block_table=compressed_block_table,
+        raw_k_ring=raw_k_ring,
+        raw_logical_positions=raw_logical_positions,
+        raw_rope_positions=raw_rope_positions,
+        raw_interval_start_positions=raw_interval_start_positions,
+        raw_state_slot_ids=raw_state_slot_ids,
+        index_q_norm_weight=index_q_norm_weight,
+        index_k_norm_weight=index_k_norm_weight,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+        gauge_mu_k_nope=gauge_mu_k_nope,
+        gauge_gq_rope=gauge_gq_rope,
+        gauge_gk_rope=gauge_gk_rope,
+        gauge_GQ_nope=gauge_GQ_nope,
+        gauge_GK_nope=gauge_GK_nope,
+        gauge_rad128=gauge_rad128,
+        tables_lut=tables_lut,
+        tables_sub_thresh=tables_sub_thresh,
+        output=output,
+        selected_positions=selected_positions,
+        cache_only=cache_only,
+        selection_only=selection_only,
+        main_k_scales=main_k_scales,
+        main_v_scales=main_v_scales,
+        iso_request_ids=iso_request_ids,
+        iso_query_positions=iso_query_positions,
+        iso_sequence_lengths=iso_sequence_lengths,
+        iso_raw_state_slot_ids=iso_raw_state_slot_ids,
+    )
 
 
 @torch.library.custom_op(
@@ -2952,98 +3039,10 @@ def _isoindex_run_op(
         state.programs, IsoIndexPrograms
     ):
         raise RuntimeError("IsoIndex custom op requires a retained native plan")
-    rows = int(index_query.shape[0])
-    _validate_sentinel_overrides(
-        rows=rows,
-        max_batch=state.caps.max_batch,
-        device=state.caps.device,
-        require_raw_slots=_is_hero_fused_decode(
-            state.caps, state._layout, rows, cache_only=cache_only
-        ),
-        iso_request_ids=iso_request_ids,
-        iso_query_positions=iso_query_positions,
-        iso_sequence_lengths=iso_sequence_lengths,
-        iso_raw_state_slot_ids=iso_raw_state_slot_ids,
-    )
-    _require_runtime_abi(
-        state.abi,
-        state.caps,
-        request_ids=request_ids,
-        rope_positions=rope_positions,
-        index_query=index_query,
-        raw_index_key=raw_index_key,
-        main_k_cache=main_k_cache,
-        main_v_cache=main_v_cache,
-        main_block_table=main_block_table,
-        isoindex_msb=isoindex_msb,
-        isoindex_lsb=isoindex_lsb,
-        isoindex_scale=isoindex_scale,
-        compressed_block_table=compressed_block_table,
-        main_k_scales=main_k_scales,
-        main_v_scales=main_v_scales,
-        raw_k_ring=raw_k_ring,
-        raw_logical_positions=raw_logical_positions,
-        raw_rope_positions=raw_rope_positions,
-        raw_interval_start_positions=raw_interval_start_positions,
-        raw_state_slot_ids=raw_state_slot_ids,
-        index_q_norm_weight=index_q_norm_weight,
-        index_k_norm_weight=index_k_norm_weight,
-        rope_cos=rope_cos,
-        rope_sin=rope_sin,
-    )
-    _check_run_aliases(
-        scratch=scratch,
-        isoindex_msb=isoindex_msb,
-        isoindex_lsb=isoindex_lsb,
-        isoindex_scale=isoindex_scale,
-        raw_k_ring=raw_k_ring,
-        raw_logical_positions=raw_logical_positions,
-        raw_rope_positions=raw_rope_positions,
-        raw_interval_start_positions=raw_interval_start_positions,
-        output=output,
-        selected_positions=selected_positions,
-        query=query,
-        index_query=index_query,
-        raw_index_key=raw_index_key,
-        request_ids=request_ids,
-        query_positions=query_positions,
-        rope_positions=rope_positions,
-        sequence_lengths=sequence_lengths,
-        query_start_loc=query_start_loc,
-        num_accepted_tokens=num_accepted_tokens,
-        is_prefilling=is_prefilling,
-        main_k_cache=main_k_cache,
-        main_v_cache=main_v_cache,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        main_k_scales=main_k_scales,
-        main_v_scales=main_v_scales,
-        main_block_table=main_block_table,
-        compressed_block_table=compressed_block_table,
-        raw_state_slot_ids=raw_state_slot_ids,
-        index_q_norm_weight=index_q_norm_weight,
-        index_k_norm_weight=index_k_norm_weight,
-        rope_cos=rope_cos,
-        rope_sin=rope_sin,
-        gauge_tensors=_gauge_named_tensors(
-            gauge_mu_k_nope,
-            gauge_gq_rope,
-            gauge_gk_rope,
-            gauge_GQ_nope,
-            gauge_GK_nope,
-            gauge_rad128,
-        ),
-        tables_lut=tables_lut,
-        tables_sub_thresh=tables_sub_thresh,
-        iso_request_ids=iso_request_ids,
-        iso_query_positions=iso_query_positions,
-        iso_sequence_lengths=iso_sequence_lengths,
-        iso_raw_state_slot_ids=iso_raw_state_slot_ids,
-    )
-    _isoindex_run_impl(
+    _validated_isoindex_run(
         state=state,
         programs=state.programs,
-        query=None if selection_only else query,
+        query=query,
         index_query=index_query,
         raw_index_key=raw_index_key,
         request_ids=request_ids,
@@ -3082,8 +3081,8 @@ def _isoindex_run_op(
         tables_sub_thresh=tables_sub_thresh,
         output=output,
         selected_positions=selected_positions,
-        cache_only=cache_only,
         selection_only=selection_only,
+        cache_only=cache_only,
         main_k_scales=main_k_scales,
         main_v_scales=main_v_scales,
         iso_request_ids=iso_request_ids,
@@ -3218,23 +3217,6 @@ def _isoindex_select_groups_op(
         query_positions=query_positions,
         rope_positions=rope_positions,
         sequence_lengths=sequence_lengths,
-        isoindex_msb=isoindex_msb,
-        isoindex_lsb=isoindex_lsb,
-        isoindex_scale=isoindex_scale,
-        compressed_block_table=compressed_block_table,
-        index_q_norm_weight=index_q_norm_weight,
-        rope_cos=rope_cos,
-        rope_sin=rope_sin,
-        gauge_tensors=_gauge_named_tensors(
-            gauge_mu_k_nope,
-            gauge_gq_rope,
-            gauge_gk_rope,
-            gauge_GQ_nope,
-            gauge_GK_nope,
-            gauge_rad128,
-        ),
-        tables_lut=tables_lut,
-        tables_sub_thresh=tables_sub_thresh,
         iso_request_ids=iso_request_ids,
         iso_query_positions=iso_query_positions,
         iso_sequence_lengths=iso_sequence_lengths,
@@ -3307,7 +3289,6 @@ def _isoindex_select_groups_op(
         )
         _launch_stage1_selector(
             caps=caps,
-            layout=layout,
             programs=state.programs,
             pool=pool,
             ws=ws,
@@ -3405,14 +3386,6 @@ def _isoindex_attention_op(
         query=query,
         request_ids=request_ids,
         query_positions=query_positions,
-        main_k_cache=main_k_cache,
-        main_v_cache=main_v_cache,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        main_k_scales=main_k_scales,
-        main_v_scales=main_v_scales,
-        main_block_table=main_block_table,
-        selected_positions=selected_positions,
     )
     _launch_stage2_attention(
         state=state,
@@ -3525,97 +3498,10 @@ def _run(
     gauge = binding.gauge
     tables = binding.tables
     if programs is not None:
-        _validate_sentinel_overrides(
-            rows=rows,
-            max_batch=caps.max_batch,
-            device=caps.device,
-            require_raw_slots=_is_hero_fused_decode(
-                caps, binding.state._layout, rows, cache_only=cache_only
-            ),
-            iso_request_ids=iso_request_ids,
-            iso_query_positions=iso_query_positions,
-            iso_sequence_lengths=iso_sequence_lengths,
-            iso_raw_state_slot_ids=iso_raw_state_slot_ids,
-        )
-        _require_runtime_abi(
-            binding.state.abi,
-            caps,
-            request_ids=request_ids,
-            rope_positions=rope_positions,
-            index_query=index_query,
-            raw_index_key=raw_index_key,
-            main_k_cache=binding.main_k_cache,
-            main_v_cache=binding.main_v_cache,
-            main_block_table=binding.main_block_table,
-            isoindex_msb=binding.isoindex_msb,
-            isoindex_lsb=binding.isoindex_lsb,
-            isoindex_scale=binding.isoindex_scale,
-            compressed_block_table=binding.compressed_block_table,
-            main_k_scales=binding.main_k_scales,
-            main_v_scales=binding.main_v_scales,
-            raw_k_ring=binding.raw_k_ring,
-            raw_logical_positions=binding.raw_logical_positions,
-            raw_rope_positions=binding.raw_rope_positions,
-            raw_interval_start_positions=binding.raw_interval_start_positions,
-            raw_state_slot_ids=binding.raw_state_slot_ids,
-            index_q_norm_weight=binding.index_q_norm_weight,
-            index_k_norm_weight=binding.index_k_norm_weight,
-            rope_cos=binding.rope_cos,
-            rope_sin=binding.rope_sin,
-        )
-        _check_run_aliases(
-            scratch=binding.scratch,
-            isoindex_msb=binding.isoindex_msb,
-            isoindex_lsb=binding.isoindex_lsb,
-            isoindex_scale=binding.isoindex_scale,
-            raw_k_ring=binding.raw_k_ring,
-            raw_logical_positions=binding.raw_logical_positions,
-            raw_rope_positions=binding.raw_rope_positions,
-            raw_interval_start_positions=binding.raw_interval_start_positions,
-            output=binding.output,
-            selected_positions=binding.selected_positions,
-            query=query,
-            index_query=index_query,
-            raw_index_key=raw_index_key,
-            request_ids=request_ids,
-            query_positions=query_positions,
-            rope_positions=rope_positions,
-            sequence_lengths=sequence_lengths,
-            query_start_loc=query_start_loc,
-            num_accepted_tokens=num_accepted_tokens,
-            is_prefilling=is_prefilling,
-            main_k_cache=binding.main_k_cache,
-            main_v_cache=binding.main_v_cache,
-            k_descale=binding.k_descale,
-            v_descale=binding.v_descale,
-            main_k_scales=binding.main_k_scales,
-            main_v_scales=binding.main_v_scales,
-            main_block_table=binding.main_block_table,
-            compressed_block_table=binding.compressed_block_table,
-            raw_state_slot_ids=binding.raw_state_slot_ids,
-            index_q_norm_weight=binding.index_q_norm_weight,
-            index_k_norm_weight=binding.index_k_norm_weight,
-            rope_cos=binding.rope_cos,
-            rope_sin=binding.rope_sin,
-            gauge_tensors=_gauge_named_tensors(
-                gauge.mu_k_nope,
-                gauge.gq_rope,
-                gauge.gk_rope,
-                gauge.GQ_nope,
-                gauge.GK_nope,
-                gauge.rad128,
-            ),
-            tables_lut=tables.lut,
-            tables_sub_thresh=tables.sub_thresh,
-            iso_request_ids=iso_request_ids,
-            iso_query_positions=iso_query_positions,
-            iso_sequence_lengths=iso_sequence_lengths,
-            iso_raw_state_slot_ids=iso_raw_state_slot_ids,
-        )
-        _isoindex_run_impl(
+        _validated_isoindex_run(
             state=binding.state,
             programs=programs,
-            query=None if selection_only else query,
+            query=query,
             index_query=index_query,
             raw_index_key=raw_index_key,
             request_ids=request_ids,
@@ -3654,8 +3540,8 @@ def _run(
             tables_sub_thresh=tables.sub_thresh,
             output=binding.output,
             selected_positions=binding.selected_positions,
-            cache_only=cache_only,
             selection_only=selection_only,
+            cache_only=cache_only,
             main_k_scales=binding.main_k_scales,
             main_v_scales=binding.main_v_scales,
             iso_request_ids=iso_request_ids,

@@ -197,15 +197,9 @@ def test_plan_declaration_and_scratch_layout_alignment():
     ):
         assert getattr(layout, field_name) % 256 == 0, field_name
 
-    # Strided 1-axis ABI reads index_query/raw_index_key natively with zero staging scratch;
+    # 1-axis ABI reads index_query/raw_index_key natively with zero staging scratch;
     # 3-axis MRoPE allocates a 256B-aligned staging_q buffer for prepare_index_query.
-    strided_abi = dict(_canonical_abi(caps))
-    strided_abi["index_query"] = FrozenMapping({"dtype": "bfloat16", "strides": (640, 128, 1)})
-    strided_abi["raw_index_key"] = FrozenMapping({"dtype": "bfloat16", "strides": (640, 1)})
-    strided_layout = _scratch_layout(
-        caps, abi=isoindex.invocation_from_descriptors(caps, operands=strided_abi)
-    )
-    assert strided_layout.staging_q_offset is None
+    assert layout.staging_q_offset is None
 
     mrope_caps = _make_caps(
         max_batch=4,
@@ -234,7 +228,7 @@ def test_plan_declaration_and_scratch_layout_alignment():
         ("surv_ids", layout.surv_ids_offset, ce * 4),
         ("cand_ids", layout.cand_ids_offset, ce * 4),
         ("cand_scores", layout.cand_scores_offset, ce * 4),
-        ("counters", layout.counters_offset, ws_rows * 2 * 4),
+        ("counters", layout.counters_offset, ws_rows * 3 * 4),
         ("pack_k", layout.pack_k_offset, layout.max_pack_groups * 128 * 2),
         ("pack_slots", layout.pack_slots_offset, layout.max_pack_groups * 4),
         ("safe_req", layout.safe_req_offset, caps.max_q_rows * 8),
@@ -296,22 +290,25 @@ def test_plan_declaration_and_scratch_layout_alignment():
     )
     verify_1m_layout = _scratch_layout(verify_1m_caps)
     assert _DECODE_DIRECT_ROW_CAP == 128
-    assert _use_decode_selector(verify_1m_caps, verify_1m_layout, 128) is True
-    assert _use_decode_selector(verify_1m_caps, verify_1m_layout, 129) is False
+    assert _use_decode_selector(128) is True
+    assert _use_decode_selector(129) is False
     assert verify_1m_layout.max_batch_groups // verify_1m_caps.max_groups == 128
     assert verify_1m_layout.max_cands_per_row == _MAX_CANDS_PER_ROW_CAP
 
-    # High z_param (> 3.0) keeps per-row candidate buffers uncapped.
+    # High z_param (> 3.0) keeps per-row candidate buffers uncapped and aligns
+    # max_batch_groups to an exact multiple of max_groups (no wasted partial tail).
     high_z_caps = _make_caps(
         max_batch=1,
         max_q_rows=4096,
         max_seq_len=262144,
         z_param=4.0,
+        score_workspace_bytes=1_500_000,
         single_token_per_request=False,
     )
     high_z_layout = _scratch_layout(high_z_caps)
     assert high_z_layout.max_cands_per_row == high_z_caps.max_groups
     assert high_z_layout.max_cand_entries == high_z_layout.max_batch_groups
+    assert high_z_layout.max_batch_groups == high_z_caps.max_groups
 
     spec_caps = _make_caps(
         max_batch=1,
@@ -939,7 +936,7 @@ def test_cutedsl_host_wrapper_capacity_guards():
         surv_ids=torch.zeros((64,), dtype=torch.int32),
         cand_ids=torch.zeros((64,), dtype=torch.int32),
         cand_scores=torch.zeros((64,)),
-        counters=torch.zeros((2, 2), dtype=torch.int32),
+        counters=torch.zeros((2, 3), dtype=torch.int32),
         out_group_ids=torch.zeros((1, 512), dtype=torch.int32),
         selected_positions=None,
         lut=torch.zeros((64,)),
@@ -1003,6 +1000,15 @@ def test_cutedsl_host_wrapper_capacity_guards():
             selected_positions_out=None,
             out_group_ids_out=torch.zeros((1, 512), dtype=torch.int32),
         )
+    with pytest.raises(ValueError, match="out_group_ids capacity"):
+        _cutedsl.select_positions_prefill_cutedsl(
+            **common,
+            index_query=torch.zeros((2, 4, 128), dtype=torch.bfloat16),
+            selected_positions_out=torch.zeros((2, 2051), dtype=torch.int32),
+            out_group_ids_out=torch.zeros((1, 512), dtype=torch.int32),
+            out_group_scores_out=torch.zeros((2, 512), dtype=torch.float32),
+            return_scores=True,
+        )
     with pytest.raises(ValueError, match="q_blk must be positive"):
         _cutedsl.select_positions_prefill_cutedsl(
             **common,
@@ -1019,6 +1025,31 @@ def test_cutedsl_host_wrapper_capacity_guards():
                 "topk_expand": None,
             },
         )
+
+    # Verify Certain-lane reservation in _selector_capacity activates strictly when
+    # return_scores=True and per-row candidate arrays are capped below max_groups.
+    capped_ws = _cutedsl.IsoIndexWorkspaceView(
+        **{
+            **ws.__dict__,
+            "max_batch": 4,
+            "max_groups": 65536,
+            "max_batch_groups": 65536 * 2,
+            "max_cands_per_row": 32768,
+            "surv_ids": torch.zeros((32768 * 2,), dtype=torch.int32),
+            "cand_ids": torch.zeros((32768 * 2,), dtype=torch.int32),
+            "cand_scores": torch.zeros((32768 * 2,)),
+        }
+    )
+    assert _cutedsl._selector_capacity(capped_ws, 2, write_scores=False) == (65536, 32768, 32768, 2)
+    assert _cutedsl._selector_capacity(capped_ws, 2, write_scores=True) == (65536, 32768, 32256, 2)
+    uncapped_ws = _cutedsl.IsoIndexWorkspaceView(
+        **{**capped_ws.__dict__, "max_groups": 1024, "max_batch_groups": 2048, "max_cands_per_row": 1024}
+    )
+    assert _cutedsl._selector_capacity(uncapped_ws, 2, write_scores=True) == (1024, 1024, 1024, 2)
+
+    # TopK512Expand SMEM allocation must fit inside SM12x's 3-CTA/SM budget (33,109 B).
+    topk_smem_bytes = _cutedsl.TOPK_SMEM_CAP * 8 + 256 * 4 + (8 + 8 + 8 + 4) * 4
+    assert topk_smem_bytes <= 33109
 
 
 def test_compute_prefill_q_blk_1m_sm120_wave_alignment(monkeypatch):
@@ -1038,6 +1069,27 @@ def test_compute_prefill_q_blk_1m_sm120_wave_alignment(monkeypatch):
     max_q_fit_256m = (256 << 20) // (262144 * 4 + 32768 * 12)
     assert max_q_fit_256m == 186
     assert _cutedsl.compute_prefill_q_blk(1024, 262144, max_q_fit_256m, 0) == 184
+    # At q_cap >= 4*sm_cnt (752), align to quad_wave_q = 752 to avoid 1.5x/2.5x half-waves
+    # in Pass1Quad (e.g. 1128 -> 752, 2048 -> 1504 instead of 1880).
+    assert _cutedsl.compute_prefill_q_blk(4096, 8192, 1200, 0) == 752
+    assert _cutedsl.compute_prefill_q_blk(4096, 8192, 2048, 0) == 1504
+
+    # SM121 (GB10): 48 SMs, 24 MiB L2 -> wave_q = 96, quad_wave_q = 192.
+    monkeypatch.setattr(_cutedsl, "_active_sms", lambda _dev: 48)
+    monkeypatch.setattr(_cutedsl, "get_l2_cache_size", lambda _dev: 24 << 20)
+    assert _cutedsl.compute_prefill_q_blk(4096, 8192, 300, 0) == 192
+    assert _cutedsl.compute_prefill_q_blk(4096, 8192, 420, 0) == 384
+
+
+def test_gauge_parse_layer_id_rejects_negative_and_non_ascii():
+    from b12x.attention.isoindex._gauges import _parse_layer_id
+
+    assert _parse_layer_id(0) == 0
+    assert _parse_layer_id("layer_7") == 7
+    assert _parse_layer_id("layers.12") == 12
+    for bad in (-1, True, "²", "layer_²", "layer_-1", ""):
+        with pytest.raises(ValueError, match="unrecognized IsoIndex gauge layer key"):
+            _parse_layer_id(bad)
 
 
 def test_bridge_launch_support_fails_closed_on_missing_prepared_key():

@@ -658,7 +658,7 @@ def validate_gauge_numerics(
 
 
 def _parse_layer_id(raw_key: object) -> int:
-    if isinstance(raw_key, int) and not isinstance(raw_key, bool):
+    if isinstance(raw_key, int) and not isinstance(raw_key, bool) and raw_key >= 0:
         return raw_key
     if isinstance(raw_key, str):
         stripped = raw_key.strip()
@@ -666,7 +666,7 @@ def _parse_layer_id(raw_key: object) -> int:
             stripped = stripped[len("layer_") :]
         elif stripped.startswith("layers."):
             stripped = stripped[len("layers.") :]
-        if stripped.isdigit():
+        if stripped.isascii() and stripped.isdigit():
             return int(stripped)
     raise ValueError(f"unrecognized IsoIndex gauge layer key: {raw_key!r}")
 
