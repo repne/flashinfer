@@ -45,7 +45,7 @@ def _launch_support(
 
 
 @register_native_triton_jit
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "raw_state_slot_stride"])
 def _sanitize_isoindex_metadata_kernel(
     request_ids,
     query_positions,
@@ -118,7 +118,9 @@ def _stage_strided_qk_kernel(
 
 
 @register_native_triton_jit
-@triton.jit(do_not_specialize=["raw_key_row_stride"])
+@triton.jit(
+    do_not_specialize=["rows", "rope_position_rows", "raw_key_row_stride"]
+)
 def _extract_completed_groups_kernel(
     raw_index_key,
     query_positions,
@@ -149,6 +151,7 @@ def _extract_completed_groups_kernel(
     compressed_table_width,
     eps,
     raw_key_row_stride,
+    MAX_BATCH: tl.constexpr,
     RING_CAPACITY: tl.constexpr,
     POSITION_AXES: tl.constexpr,
     MROPE_INTERLEAVED: tl.constexpr,
@@ -174,6 +177,7 @@ def _extract_completed_groups_kernel(
             is_close = (
                 in_bounds
                 & (cand_req >= 0)
+                & (cand_req < MAX_BATCH)
                 & (cand_pos >= 0)
                 & (((cand_pos + 1) % 4) == 0)
             )
@@ -188,7 +192,7 @@ def _extract_completed_groups_kernel(
         request = tl.load(request_ids + row).to(tl.int64)
         position = tl.load(query_positions + row).to(tl.int64)
 
-    real_request = (row >= 0) & (request >= 0) & (position >= 0)
+    real_request = (row >= 0) & (request >= 0) & (request < MAX_BATCH) & (position >= 0)
     complete = real_request & (((position + 1) % 4) == 0)
     state_slot = tl.load(
         raw_state_slot_ids + request * raw_state_slot_stride,
@@ -416,6 +420,7 @@ def launch_extract_completed_groups(
     compressed_block_table: torch.Tensor,
     out_k: torch.Tensor,
     out_slot_mapping: torch.Tensor,
+    max_batch: int,
     ring_capacity: int,
     position_axes: int,
     mrope_sections: tuple[int, int, int] | None,
@@ -465,6 +470,7 @@ def launch_extract_completed_groups(
         int(compressed_block_table.shape[1]),
         float(rms_norm_eps),
         int(raw_index_key.stride(0)),
+        MAX_BATCH=int(max_batch),
         RING_CAPACITY=int(ring_capacity),
         POSITION_AXES=int(position_axes),
         MROPE_INTERLEAVED=bool(mrope_interleaved),

@@ -1,0 +1,1559 @@
+"""SM120/SM121 GPU numerical, lifecycle, and CUDA-graph tests for b12x.attention.isoindex."""
+
+from __future__ import annotations
+
+import math
+from contextlib import ExitStack
+from contextvars import ContextVar
+
+import pytest
+import torch
+
+from b12x._lib.program_cache import evict_unretained
+from b12x._lib.runtime_control import kernel_resolution_guard
+from b12x.attention import isoindex
+from b12x.attention.isoindex._contract import (
+    BUDGET_GROUPS,
+    COMPRESS_RATIO,
+    INDEX_HEAD_DIM,
+    INDEX_HEADS,
+    INDEX_ROTARY_DIM,
+    PAGE_SIZE_GROUPS,
+    PAGE_TOKENS,
+    SELECTION_WIDTH,
+    _canonical_abi,
+)
+from b12x.attention.isoindex._gauges import (
+    IsoIndexGauge,
+    build_identity_gauge,
+    fit_centered_bures_gauge,
+)
+from b12x.attention.qsa.reference import sparse_paged_gqa_reference
+from b12x.preparation import PreparationSession, PreparedCall
+
+from ..conftest import require_b12x
+
+
+_test_resources: ContextVar[ExitStack | None] = ContextVar(
+    "isoindex_test_resources", default=None
+)
+
+
+@pytest.fixture(autouse=True)
+def _retain_isoindex_test_resources():
+    with ExitStack() as resources:
+        token = _test_resources.set(resources)
+        try:
+            yield
+        finally:
+            _test_resources.reset(token)
+
+
+def _resources() -> ExitStack:
+    resources = _test_resources.get()
+    if resources is None:
+        raise RuntimeError("IsoIndex GPU test resources require the test scope")
+    return resources
+
+
+def _require_isoindex_device() -> torch.device:
+    device = require_b12x()
+    if not isoindex.is_supported(device):
+        pytest.skip("b12x.attention.isoindex requires SM120/SM121 with CuTeDSL and Triton")
+    return device
+
+
+# ---------------------------------------------------------------------------
+# Pure-PyTorch numerical reference helpers
+# ---------------------------------------------------------------------------
+
+
+def _gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    inv_rms = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)
+    return xf * inv_rms * (1.0 + weight.float())
+
+
+def _apply_rope_1d(
+    x: torch.Tensor,
+    pos: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    out = x.float().clone()
+    half = INDEX_ROTARY_DIM // 2
+    valid = (pos >= 0) & (pos < cos.shape[0])
+    safe_pos = pos.clamp(0, cos.shape[0] - 1)
+    c = torch.where(valid.unsqueeze(-1), cos[safe_pos].float(), torch.ones((1, half), device=x.device))
+    s = torch.where(valid.unsqueeze(-1), sin[safe_pos].float(), torch.zeros((1, half), device=x.device))
+    while c.ndim < out.ndim:
+        c = c.unsqueeze(-2)
+        s = s.unsqueeze(-2)
+    x0 = out[..., :half]
+    x1 = out[..., half:INDEX_ROTARY_DIM]
+    out[..., :half] = x0 * c - x1 * s
+    out[..., half:INDEX_ROTARY_DIM] = x1 * c + x0 * s
+    return out
+
+
+def _apply_mrope_3d(
+    x: torch.Tensor,
+    pos_3: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    sections: tuple[int, int, int],
+    interleaved: bool,
+) -> torch.Tensor:
+    out = x.float().clone()
+    half = INDEX_ROTARY_DIM // 2
+    pair = torch.arange(half, device=x.device)
+    if interleaved:
+        s0, s1, s2 = sections
+        axis = torch.where(
+            (pair % 3 == 1) & (pair < 3 * s1),
+            torch.ones_like(pair),
+            torch.where((pair % 3 == 2) & (pair < 3 * s2), torch.full_like(pair, 2), torch.zeros_like(pair)),
+        )
+    else:
+        s0, s1, _ = sections
+        axis = torch.where(
+            pair < s0,
+            torch.zeros_like(pair),
+            torch.where(pair < s0 + s1, torch.ones_like(pair), torch.full_like(pair, 2)),
+        )
+    pos_per_pair = pos_3[..., axis]  # [..., 32]
+    valid = (pos_per_pair >= 0) & (pos_per_pair < cos.shape[0])
+    safe_pos = pos_per_pair.clamp(0, cos.shape[0] - 1)
+    pair_idx = pair.expand_as(safe_pos)
+    c = torch.where(valid, cos[safe_pos, pair_idx].float(), torch.ones_like(safe_pos, dtype=torch.float32))
+    s = torch.where(valid, sin[safe_pos, pair_idx].float(), torch.zeros_like(safe_pos, dtype=torch.float32))
+    while c.ndim < out.ndim:
+        c = c.unsqueeze(-2)
+        s = s.unsqueeze(-2)
+    x0 = out[..., :half]
+    x1 = out[..., half:INDEX_ROTARY_DIM]
+    out[..., :half] = x0 * c - x1 * s
+    out[..., half:INDEX_ROTARY_DIM] = x1 * c + x0 * s
+    return out
+
+
+def _make_rope_tables(num_positions: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    half = INDEX_ROTARY_DIM // 2
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, dtype=torch.float32, device=device) / half))
+    pos = torch.arange(num_positions, dtype=torch.float32, device=device)
+    angles = pos[:, None] * inv_freq[None, :]
+    return torch.cos(angles).contiguous(), torch.sin(angles).contiguous()
+
+
+def _ref_group_scores(
+    *,
+    q_raw: torch.Tensor,          # [4, 128]
+    q_rope: torch.Tensor,         # [axes]
+    k_raw_seq: torch.Tensor,      # [num_groups * 4, 128]
+    k_rope_seq: torch.Tensor,     # [num_groups * 4, axes]
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    eps: float,
+    position_axes: int,
+    mrope_sections: tuple[int, int, int] | None,
+    mrope_interleaved: bool,
+) -> torch.Tensor:
+    num_groups = k_raw_seq.shape[0] // COMPRESS_RATIO
+    q_norm = _gemma_rmsnorm(q_raw, q_norm_w, eps)
+    k_pooled = k_raw_seq[: num_groups * COMPRESS_RATIO].view(num_groups, COMPRESS_RATIO, INDEX_HEAD_DIM).float().mean(dim=1)
+    k_norm = _gemma_rmsnorm(k_pooled, k_norm_w, eps)
+    k_first_rope = k_rope_seq[0 : num_groups * COMPRESS_RATIO : COMPRESS_RATIO]
+    if position_axes == 1:
+        q_rot = _apply_rope_1d(q_norm, q_rope[0:1].squeeze(0), cos, sin)
+        k_rot = _apply_rope_1d(k_norm, k_first_rope[:, 0], cos, sin)
+    else:
+        assert mrope_sections is not None
+        q_rot = _apply_mrope_3d(q_norm, q_rope, cos, sin, mrope_sections, mrope_interleaved)
+        k_rot = _apply_mrope_3d(k_norm, k_first_rope, cos, sin, mrope_sections, mrope_interleaved)
+    dots = torch.einsum("hd,gd->gh", q_rot, k_rot)
+    return torch.relu(dots).sum(dim=-1) / math.sqrt(INDEX_HEAD_DIM)
+
+
+def _reference_stage2_bf16(
+    binding: isoindex.Binding,
+    query: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    selected_positions: torch.Tensor,
+) -> torch.Tensor:
+    rows = int(query.shape[0])
+    k_cache = binding.main_k_cache.float().cpu()
+    v_cache = binding.main_v_cache.float().cpu()
+    if binding.k_descale is not None:
+        k_cache = k_cache * float(binding.k_descale.item())
+    if binding.v_descale is not None:
+        v_cache = v_cache * float(binding.v_descale.item())
+    out = sparse_paged_gqa_reference(
+        query=query.cpu(),
+        key_cache=k_cache,
+        value_cache=v_cache,
+        block_table=binding.main_block_table.cpu(),
+        request_ids=request_ids.cpu(),
+        selected_positions=selected_positions[:rows].cpu(),
+        query_positions=query_positions.cpu(),
+    )
+    return out.to(device=query.device, dtype=torch.bfloat16)
+
+
+# ---------------------------------------------------------------------------
+# Session + Binding + Dynamic input fixture helpers
+# ---------------------------------------------------------------------------
+
+
+def _build_binding(
+    caps: isoindex.Caps,
+    *,
+    gauge: IsoIndexGauge | None = None,
+    rope_table_rows: int | None = None,
+    invocation_overrides: dict[str, dict[str, object]] | None = None,
+    selection_stream: torch.cuda.Stream | None = None,
+    freeze_session: bool = False,
+    cache_dir=None,
+) -> tuple[isoindex.Binding, PreparationSession, isoindex.Plan]:
+    device = caps.device
+    abi_ops = dict(_canonical_abi(caps))
+    if invocation_overrides:
+        abi_ops.update(invocation_overrides)
+    invocation = isoindex.invocation_from_descriptors(caps, operands=abi_ops)
+    declaration = isoindex.plan(caps, invocation=invocation)
+    req = caps.cache_requirements
+
+    main_k = torch.randn(
+        (caps.num_main_cache_pages, *req.main_k_page_shape),
+        dtype=torch.bfloat16,
+        device=device,
+    ) * 0.25
+    main_v = torch.randn_like(main_k) * 0.25
+    if caps.kv_dtype == torch.float8_e4m3fn:
+        main_k = main_k.to(torch.float8_e4m3fn)
+        main_v = main_v.to(torch.float8_e4m3fn)
+        k_descale = torch.ones((1,), dtype=torch.float32, device=device)
+        v_descale = torch.ones((1,), dtype=torch.float32, device=device)
+    else:
+        k_descale = None
+        v_descale = None
+
+    main_bt = torch.full((caps.max_batch, caps.main_table_width), -1, dtype=torch.int32, device=device)
+    comp_bt = torch.full((caps.max_batch, caps.compressed_table_width), -1, dtype=torch.int32, device=device)
+    isoindex_msb = torch.zeros(
+        (caps.num_compressed_cache_pages, *req.isoindex_msb_page_shape),
+        dtype=torch.uint8,
+        device=device,
+    )
+    isoindex_lsb = torch.zeros(
+        (caps.num_compressed_cache_pages, *req.isoindex_lsb_page_shape),
+        dtype=torch.uint8,
+        device=device,
+    )
+    isoindex_scale = torch.ones(
+        (caps.num_compressed_cache_pages, *req.isoindex_scale_page_shape),
+        dtype=torch.float16,
+        device=device,
+    )
+    raw_k_ring = torch.zeros(
+        (caps.max_raw_state_slots, caps.raw_ring_capacity, INDEX_HEAD_DIM),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    raw_logical = torch.full(
+        (caps.max_raw_state_slots, caps.raw_ring_capacity), -1, dtype=torch.int64, device=device
+    )
+    raw_rope = torch.full(
+        (caps.max_raw_state_slots, caps.raw_ring_capacity, caps.position_axes),
+        -1,
+        dtype=torch.int64,
+        device=device,
+    )
+    raw_interval = torch.full(
+        (caps.max_raw_state_slots,), -1, dtype=torch.int64, device=device
+    )
+    slot_dtype = getattr(torch, abi_ops["raw_state_slot_ids"]["dtype"])
+    raw_slots = torch.arange(caps.max_batch, dtype=slot_dtype, device=device)
+    q_norm = torch.linspace(-0.15, 0.15, INDEX_HEAD_DIM, dtype=torch.float32, device=device)
+    k_norm = torch.linspace(0.10, -0.10, INDEX_HEAD_DIM, dtype=torch.float32, device=device)
+    n_rope = int(rope_table_rows if rope_table_rows is not None else caps.max_seq_len)
+    rope_cos, rope_sin = _make_rope_tables(n_rope, device)
+    gauge_obj = build_identity_gauge(device) if gauge is None else gauge.to(device)
+    tables = isoindex.allocate_tables(caps.lsb_bits, device)
+    output = torch.zeros((caps.max_q_rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device)
+    selected = torch.full((caps.max_q_rows, SELECTION_WIDTH), -1, dtype=torch.int32, device=device)
+
+    binding_kwargs = dict(
+        main_k_cache=main_k,
+        main_v_cache=main_v,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        main_block_table=main_bt,
+        isoindex_msb=isoindex_msb,
+        isoindex_lsb=isoindex_lsb,
+        isoindex_scale=isoindex_scale,
+        compressed_block_table=comp_bt,
+        raw_k_ring=raw_k_ring,
+        raw_logical_positions=raw_logical,
+        raw_rope_positions=raw_rope,
+        raw_interval_start_positions=raw_interval,
+        raw_state_slot_ids=raw_slots,
+        index_q_norm_weight=q_norm,
+        index_k_norm_weight=k_norm,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+        gauge=gauge_obj,
+        tables=tables,
+        output=output,
+        selected_positions=selected,
+    )
+
+    req_dtype = getattr(torch, abi_ops["request_ids"]["dtype"])
+    iq_strides = tuple(abi_ops["index_query"]["strides"])
+    ik_strides = tuple(abi_ops["raw_index_key"]["strides"])
+    rp_strides = tuple(abi_ops["rope_positions"]["strides"])
+
+    def _make_dummy_dynamic(rows: int = 1) -> dict[str, torch.Tensor]:
+        iq = torch.empty_strided((rows, INDEX_HEADS, INDEX_HEAD_DIM), iq_strides, dtype=torch.bfloat16, device=device)
+        iq.zero_()
+        ik = torch.empty_strided((rows, INDEX_HEAD_DIM), ik_strides, dtype=torch.bfloat16, device=device)
+        ik.zero_()
+        rp = torch.empty_strided((rows, caps.position_axes), rp_strides, dtype=torch.int64, device=device)
+        rp.zero_()
+        qsl = torch.zeros((caps.max_batch + 1,), dtype=torch.int32, device=device)
+        qsl[1:] = rows
+        return dict(
+            query=torch.zeros((rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device),
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=torch.zeros((rows,), dtype=req_dtype, device=device),
+            query_positions=torch.zeros((rows,), dtype=torch.int64, device=device),
+            rope_positions=rp,
+            sequence_lengths=torch.ones((caps.max_batch,), dtype=torch.int32, device=device),
+            query_start_loc=qsl,
+            num_accepted_tokens=torch.ones((caps.max_batch,), dtype=torch.int32, device=device),
+            is_prefilling=torch.zeros((caps.max_batch,), dtype=torch.bool, device=device),
+        )
+
+    prepared_spec: dict[str, object] = {}
+
+    def prepare_call(state: object) -> PreparedCall:
+        spec = state.scratch_specs()[0]
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        prep_binding = state.bind_for_preparation(scratch=scratch, **binding_kwargs)
+        restore_tensors = (
+            prep_binding.isoindex_msb,
+            prep_binding.isoindex_lsb,
+            prep_binding.isoindex_scale,
+            prep_binding.raw_k_ring,
+            prep_binding.raw_logical_positions,
+            prep_binding.raw_rope_positions,
+            prep_binding.raw_interval_start_positions,
+            prep_binding.output,
+            prep_binding.selected_positions,
+        )
+        snaps = tuple(t.clone() for t in restore_tensors)
+        dyn = _make_dummy_dynamic(rows=1)
+
+        def restore() -> None:
+            for t, s in zip(restore_tensors, snaps, strict=True):
+                t.copy_(s)
+
+        prepared_spec["spec"] = spec
+        return PreparedCall(
+            run=lambda: state.run_for_preparation(prep_binding, **dyn),
+            reset=restore,
+            restore=restore,
+            owners=(scratch, prep_binding, snaps, dyn),
+        )
+
+    resources = _resources()
+    session = resources.enter_context(
+        PreparationSession(device=device, autotune=False, cache_dir=cache_dir)
+    )
+    result = session.prepare(
+        (declaration.request(name="isoindex-gpu-test", prepare_call=prepare_call),)
+    )
+    resources.callback(result.close)
+    if freeze_session:
+        session.freeze()
+    spec = prepared_spec["spec"]
+    scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+    binding = isoindex.bind(
+        declaration,
+        scratch=scratch,
+        selection_stream=selection_stream,
+        **binding_kwargs,
+    )
+    return binding, session, declaration
+
+
+def _assign_contiguous_pages(binding: isoindex.Binding, seq_lens: list[int]) -> None:
+    """Assign distinct physical pages per request across both main and compressed tables."""
+    next_page = 0
+    for req_id, slen in enumerate(seq_lens):
+        n_pages = math.ceil(slen / PAGE_TOKENS)
+        pages = torch.arange(next_page, next_page + n_pages, dtype=torch.int32, device=binding.main_block_table.device)
+        binding.main_block_table[req_id, :n_pages] = pages
+        binding.compressed_block_table[req_id, :n_pages] = pages
+        next_page += n_pages
+
+
+def _populate_history_via_cache_only(
+    binding: isoindex.Binding,
+    k_seqs: list[torch.Tensor],          # list of [L_r, 128] bf16
+    rope_seqs: list[torch.Tensor],       # list of [L_r, axes] i64
+) -> None:
+    """Ingest per-request key histories into IsoIndex bit-plane pool + raw ring."""
+    caps = binding.state.caps
+    device = caps.device
+    max_batch = caps.max_batch
+    max_q_rows = caps.max_q_rows
+    req_dtype = getattr(torch, binding.state.abi["operands"]["request_ids"]["dtype"])
+
+    for req_id, (k_seq, rp_seq) in enumerate(zip(k_seqs, rope_seqs, strict=True)):
+        L = int(k_seq.shape[0])
+        for start in range(0, L, max_q_rows):
+            end = min(L, start + max_q_rows)
+            cnt = end - start
+            q_dummy = torch.zeros((cnt, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device)
+            iq_dummy = torch.zeros((cnt, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device)
+            req_ids = torch.full((cnt,), req_id, dtype=req_dtype, device=device)
+            q_pos = torch.arange(start, end, dtype=torch.int64, device=device)
+            seq_lens = torch.zeros((max_batch,), dtype=torch.int32, device=device)
+            seq_lens[req_id] = end
+            qsl = torch.zeros((max_batch + 1,), dtype=torch.int32, device=device)
+            qsl[req_id + 1 :] = cnt
+            isoindex.run(
+                binding,
+                query=q_dummy,
+                index_query=iq_dummy,
+                raw_index_key=k_seq[start:end].contiguous(),
+                request_ids=req_ids,
+                query_positions=q_pos,
+                rope_positions=rp_seq[start:end].contiguous(),
+                sequence_lengths=seq_lens,
+                query_start_loc=qsl,
+                num_accepted_tokens=torch.ones((max_batch,), dtype=torch.int32, device=device),
+                is_prefilling=torch.ones((max_batch,), dtype=torch.bool, device=device),
+                cache_only=True,
+            )
+
+
+def _recall_at_k(ref_scores: torch.Tensor, selected_groups: torch.Tensor, k: int = BUDGET_GROUPS) -> float:
+    ref_top = set(torch.topk(ref_scores, k).indices.tolist())
+    got = set(int(g) for g in selected_groups.tolist() if int(g) >= 0)
+    return len(ref_top & got) / float(k)
+
+
+def _selected_groups_from_positions(selected_positions_row: torch.Tensor) -> torch.Tensor:
+    # First 2048 slots hold 512 groups expanded to 4 consecutive tokens each.
+    first_tok = selected_positions_row[: BUDGET_GROUPS * COMPRESS_RATIO : COMPRESS_RATIO]
+    return torch.where(first_tok >= 0, first_tok // COMPRESS_RATIO, torch.full_like(first_tok, -1))
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("lsb_bits", "position_axes", "single_token_per_request", "kv_dtype"),
+    [
+        (4, 1, True, torch.bfloat16),      # Hero fused decode 2+4b BF16
+        (2, 1, True, torch.float8_e4m3fn), # Hero fused decode 2+2b FP8
+        (4, 3, False, torch.bfloat16),     # 3-axis interleaved MRoPE multi-token
+        (2, 1, False, torch.bfloat16),     # Chunked prefill Pass1Quad (rows > 64) ragged
+    ],
+)
+def test_decode_and_prefill_parity(
+    lsb_bits: int,
+    position_axes: int,
+    single_token_per_request: bool,
+    kv_dtype: torch.dtype,
+):
+    device = _require_isoindex_device()
+    torch.manual_seed(100 + lsb_bits * 10 + position_axes + int(single_token_per_request))
+
+    is_prefill_quad = (not single_token_per_request) and position_axes == 1
+    max_batch = 2
+    max_q_rows = 2 if single_token_per_request else (80 if is_prefill_quad else 8)
+    seq_lens_hist = [2399, 2299]  # Req 0 closes group 599 on next decode token (pos=2399)!
+    max_seq_len = 3072
+    total_pages = sum(math.ceil(max_seq_len / PAGE_TOKENS) for _ in range(max_batch))
+
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=max_q_rows,
+        max_seq_len=max_seq_len,
+        num_main_cache_pages=total_pages,
+        num_compressed_cache_pages=total_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=lsb_bits,
+        z_param=1.0,
+        single_token_per_request=single_token_per_request,
+        position_axes=position_axes,
+        mrope_sections=(11, 11, 10) if position_axes == 3 else None,
+        mrope_interleaved=(position_axes == 3),
+        kv_dtype=kv_dtype,
+    )
+
+    # Fit a real centered Bures gauge on synthetic non-isotropic NoPE/RoPE distributions.
+    fit_k = torch.randn((512, INDEX_HEAD_DIM), device=device) * 0.8
+    fit_k[:, 64:] += 0.6
+    fit_q = torch.randn((256, INDEX_HEADS, INDEX_HEAD_DIM), device=device) * 0.8
+    gauge = fit_centered_bures_gauge(fit_q, fit_k)
+
+    # Populate history via a temporary multi-token plan or directly via same plan when non-single-token.
+    binding, _, _ = _build_binding(caps, gauge=gauge)
+    _assign_contiguous_pages(binding, [max_seq_len, max_seq_len])
+
+    # Build histories with strong structured signal in ~200 groups so top-512 is well-separated.
+    k_seqs: list[torch.Tensor] = []
+    rope_seqs: list[torch.Tensor] = []
+    for r, L in enumerate(seq_lens_hist):
+        k_seq = (torch.randn((L + max_q_rows, INDEX_HEAD_DIM), device=device) * 0.5).to(torch.bfloat16)
+        k_seq[:, 64:] += 0.5
+        # Boost specific groups to create clean score separation.
+        signal_dir = torch.randn((INDEX_HEAD_DIM,), device=device)
+        signal_dir = (signal_dir / signal_dir.norm() * 2.5).to(torch.bfloat16)
+        for g in range(0, L // 4, 3):
+            k_seq[g * 4 : g * 4 + 4] += signal_dir
+        k_seqs.append(k_seq)
+        pos_1d = torch.arange(L + max_q_rows, dtype=torch.int64, device=device)
+        if position_axes == 1:
+            rope_seqs.append(pos_1d[:, None])
+        else:
+            rope_seqs.append(torch.stack([pos_1d, (pos_1d * 2) % max_seq_len, (pos_1d + 7) % max_seq_len], dim=-1))
+
+    # Populate history using cache_only=True.
+    # For single_token_per_request=True (max_q_rows=2), batch-pack history with a helper prefill binding
+    # sharing the exact same cache tensors so setup is fast (~2ms instead of 2400 steps).
+    if single_token_per_request:
+        pop_caps = isoindex.Caps(
+            device=device,
+            max_batch=max_batch,
+            max_raw_state_slots=max_batch,
+            max_q_rows=512,
+            max_seq_len=max_seq_len,
+            num_main_cache_pages=total_pages,
+            num_compressed_cache_pages=total_pages,
+            q_heads=16,
+            kv_heads=2,
+            lsb_bits=lsb_bits,
+            single_token_per_request=False,
+            position_axes=position_axes,
+            kv_dtype=kv_dtype,
+        )
+        pop_plan = isoindex.plan(pop_caps)
+        resources = _resources()
+        pop_sess = resources.enter_context(PreparationSession(device=device, autotune=False))
+        pop_spec: dict[str, object] = {}
+
+        def _prep_pop(state):
+            spec = state.scratch_specs()[0]
+            pop_spec["spec"] = spec
+            scr = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+            b = state.bind_for_preparation(
+                scratch=scr,
+                main_k_cache=binding.main_k_cache,
+                main_v_cache=binding.main_v_cache,
+                k_descale=binding.k_descale,
+                v_descale=binding.v_descale,
+                main_block_table=binding.main_block_table,
+                isoindex_msb=binding.isoindex_msb,
+                isoindex_lsb=binding.isoindex_lsb,
+                isoindex_scale=binding.isoindex_scale,
+                compressed_block_table=binding.compressed_block_table,
+                raw_k_ring=binding.raw_k_ring,
+                raw_logical_positions=binding.raw_logical_positions,
+                raw_rope_positions=binding.raw_rope_positions,
+                raw_interval_start_positions=binding.raw_interval_start_positions,
+                raw_state_slot_ids=binding.raw_state_slot_ids,
+                index_q_norm_weight=binding.index_q_norm_weight,
+                index_k_norm_weight=binding.index_k_norm_weight,
+                rope_cos=binding.rope_cos,
+                rope_sin=binding.rope_sin,
+                gauge=binding.gauge,
+                tables=binding.tables,
+                output=torch.empty((512, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device),
+                selected_positions=torch.full((512, SELECTION_WIDTH), -1, dtype=torch.int32, device=device),
+            )
+            return PreparedCall(
+                run=lambda: state.run_for_preparation(
+                    b,
+                    query=torch.zeros((1, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device),
+                    index_query=torch.zeros((1, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device),
+                    raw_index_key=torch.zeros((1, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device),
+                    request_ids=torch.zeros((1,), dtype=torch.int64, device=device),
+                    query_positions=torch.zeros((1,), dtype=torch.int64, device=device),
+                    rope_positions=torch.zeros((1, position_axes), dtype=torch.int64, device=device),
+                    sequence_lengths=torch.ones((max_batch,), dtype=torch.int32, device=device),
+                    query_start_loc=torch.tensor([0, 1, 1], dtype=torch.int32, device=device),
+                    num_accepted_tokens=torch.ones((max_batch,), dtype=torch.int32, device=device),
+                    is_prefilling=torch.ones((max_batch,), dtype=torch.bool, device=device),
+                    cache_only=True,
+                ),
+                owners=(scr, b),
+            )
+
+        pop_res = pop_sess.prepare((pop_plan.request(name="pop", prepare_call=_prep_pop),))
+        resources.callback(pop_res.close)
+        pop_scr = torch.empty(pop_spec["spec"].shape, dtype=pop_spec["spec"].dtype, device=device)
+        pop_binding = isoindex.bind(
+            pop_plan,
+            scratch=pop_scr,
+            main_k_cache=binding.main_k_cache,
+            main_v_cache=binding.main_v_cache,
+            k_descale=binding.k_descale,
+            v_descale=binding.v_descale,
+            main_block_table=binding.main_block_table,
+            isoindex_msb=binding.isoindex_msb,
+            isoindex_lsb=binding.isoindex_lsb,
+            isoindex_scale=binding.isoindex_scale,
+            compressed_block_table=binding.compressed_block_table,
+            raw_k_ring=binding.raw_k_ring,
+            raw_logical_positions=binding.raw_logical_positions,
+            raw_rope_positions=binding.raw_rope_positions,
+            raw_interval_start_positions=binding.raw_interval_start_positions,
+            raw_state_slot_ids=binding.raw_state_slot_ids,
+            index_q_norm_weight=binding.index_q_norm_weight,
+            index_k_norm_weight=binding.index_k_norm_weight,
+            rope_cos=binding.rope_cos,
+            rope_sin=binding.rope_sin,
+            gauge=binding.gauge,
+            tables=binding.tables,
+            output=torch.empty((512, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device),
+            selected_positions=torch.full((512, SELECTION_WIDTH), -1, dtype=torch.int32, device=device),
+        )
+        _populate_history_via_cache_only(
+            pop_binding,
+            [k_seqs[0][: seq_lens_hist[0]], k_seqs[1][: seq_lens_hist[1]]],
+            [rope_seqs[0][: seq_lens_hist[0]], rope_seqs[1][: seq_lens_hist[1]]],
+        )
+    else:
+        _populate_history_via_cache_only(
+            binding,
+            [k_seqs[0][: seq_lens_hist[0]], k_seqs[1][: seq_lens_hist[1]]],
+            [rope_seqs[0][: seq_lens_hist[0]], rope_seqs[1][: seq_lens_hist[1]]],
+        )
+
+    # Now build the live decode / multi-token / chunked-prefill step.
+    if single_token_per_request:
+        per_req_new = [1, 1]
+    elif is_prefill_quad:
+        # 72 rows across 2 requests -> triggers Pass1Quad with mixed-request quads (same_all == 0)!
+        per_req_new = [37, 35]
+    else:
+        per_req_new = [4, 4]
+    total_rows = sum(per_req_new)
+
+    req_ids = torch.cat([torch.full((n,), r, dtype=torch.int64, device=device) for r, n in enumerate(per_req_new)])
+    q_pos = torch.cat([
+        torch.arange(seq_lens_hist[r], seq_lens_hist[r] + n, dtype=torch.int64, device=device)
+        for r, n in enumerate(per_req_new)
+    ])
+    r_pos = torch.cat([
+        rope_seqs[r][seq_lens_hist[r] : seq_lens_hist[r] + n]
+        for r, n in enumerate(per_req_new)
+    ])
+    new_k = torch.cat([
+        k_seqs[r][seq_lens_hist[r] : seq_lens_hist[r] + n]
+        for r, n in enumerate(per_req_new)
+    ])
+    seq_lens = torch.tensor(
+        [seq_lens_hist[r] + per_req_new[r] for r in range(max_batch)],
+        dtype=torch.int32,
+        device=device,
+    )
+    qsl = torch.tensor([0, per_req_new[0], total_rows], dtype=torch.int32, device=device)
+    is_pref = torch.tensor([not single_token_per_request] * max_batch, dtype=torch.bool, device=device)
+    query = (torch.randn((total_rows, caps.q_heads, caps.head_dim), device=device) * 0.5).to(torch.bfloat16)
+    index_query = (torch.randn((total_rows, INDEX_HEADS, INDEX_HEAD_DIM), device=device) * 0.8).to(torch.bfloat16)
+    index_query[:, :, 64:] += 0.3
+
+    out = isoindex.run(
+        binding,
+        query=query,
+        index_query=index_query,
+        raw_index_key=new_k,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seq_lens,
+        query_start_loc=qsl,
+        num_accepted_tokens=torch.ones((max_batch,), dtype=torch.int32, device=device),
+        is_prefilling=is_pref,
+    )
+    assert out is not None and out.shape == (total_rows, caps.q_heads, caps.head_dim)
+    torch.cuda.synchronize(device)
+
+    # 1. Verify raw_interval_start_positions updated properly in both hero and non-hero paths!
+    for r in range(max_batch):
+        expected_anchor = (
+            seq_lens_hist[r] + per_req_new[r] - 1
+            if not single_token_per_request
+            else seq_lens_hist[r]
+        )
+        assert int(binding.raw_interval_start_positions[r].item()) == expected_anchor
+
+    # 2. Verify Stage-1 recall@512 and exact tail tokens against pure-PyTorch reference.
+    min_recall = 0.90 if lsb_bits == 4 else 0.82
+    sample_rows = [0, total_rows - 1] if total_rows > 2 else list(range(total_rows))
+    for row in sample_rows:
+        r = int(req_ids[row].item())
+        p = int(q_pos[row].item())
+        eff_toks = min(p + 1, int(seq_lens[r].item()))
+        n_groups = eff_toks // COMPRESS_RATIO
+        ref_scores = _ref_group_scores(
+            q_raw=index_query[row],
+            q_rope=r_pos[row],
+            k_raw_seq=k_seqs[r][: n_groups * COMPRESS_RATIO],
+            k_rope_seq=rope_seqs[r][: n_groups * COMPRESS_RATIO],
+            q_norm_w=binding.index_q_norm_weight,
+            k_norm_w=binding.index_k_norm_weight,
+            cos=binding.rope_cos,
+            sin=binding.rope_sin,
+            eps=caps.rms_norm_eps,
+            position_axes=position_axes,
+            mrope_sections=caps.mrope_sections,
+            mrope_interleaved=caps.mrope_interleaved,
+        )
+        sel_groups = _selected_groups_from_positions(binding.selected_positions[row])
+        recall = _recall_at_k(ref_scores, sel_groups)
+        assert recall >= min_recall, f"row {row} recall={recall:.3f} < {min_recall}"
+        # Verify exact tail tokens in slots [2048..2050].
+        expected_tail = [
+            n_groups * COMPRESS_RATIO + t if (n_groups * COMPRESS_RATIO + t) < eff_toks else -1
+            for t in range(3)
+        ]
+        assert binding.selected_positions[row, 2048:2051].tolist() == expected_tail
+
+    # 3. Verify Stage-2 sparse GQA output matches exact PyTorch reference over selected_positions.
+    ref_out = _reference_stage2_bf16(binding, query, req_ids, q_pos, binding.selected_positions)
+    torch.testing.assert_close(out, ref_out, atol=2.5e-2, rtol=2.5e-2)
+
+
+@pytest.mark.parametrize("single_token_per_request", [True, False])
+def test_scalar_rope_offset_parity(single_token_per_request: bool):
+    """Verify position_axes=1 uses rope_positions[:, 0] (not query_positions) for Q and K RoPE."""
+    device = _require_isoindex_device()
+    torch.manual_seed(2026)
+
+    max_batch = 1
+    max_q_rows = 1 if single_token_per_request else 72
+    hist_len = 2200  # 550 groups (> 512)
+    rope_offset = 173  # Deliberately distinct from logical query_positions!
+    max_seq_len = 3072
+    n_pages = math.ceil(max_seq_len / PAGE_TOKENS)
+
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=1,
+        max_q_rows=max_q_rows,
+        max_seq_len=max_seq_len,
+        num_main_cache_pages=n_pages,
+        num_compressed_cache_pages=n_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=single_token_per_request,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    binding, _, _ = _build_binding(caps, rope_table_rows=max_seq_len + rope_offset + 128)
+    _assign_contiguous_pages(binding, [max_seq_len])
+
+    # Build background keys with small amplitude, plus a planted target group at group 549
+    # (tokens 2196..2199) whose RoPE angle ONLY aligns with the query at rope_positions (NOT query_positions).
+    total_k = hist_len + max_q_rows
+    k_seq = (torch.randn((total_k, INDEX_HEAD_DIM), device=device) * 0.15).to(torch.bfloat16)
+    rope_seq = (torch.arange(total_k, dtype=torch.int64, device=device) + rope_offset)[:, None]
+
+    # Put pure rotary signal in dims [0:64] for closing group 549 (tokens 2196..2199).
+    target_group = 549
+    target_base = target_group * 4
+    k_seq[target_base : target_base + 4] = 0
+    k_seq[target_base : target_base + 4, :64] = 3.0  # Strong rotary-only key
+
+    # Populate tokens 0..2198 (leaving token 2199 to close group 549 on the live hero decode step!).
+    init_len = target_base + 3 if single_token_per_request else hist_len
+    if single_token_per_request:
+        # Ingest 0..2198 in a fast prefill pass using a separate binding on the same caches.
+        pop_caps = isoindex.Caps(
+            device=device,
+            max_batch=1,
+            max_raw_state_slots=1,
+            max_q_rows=512,
+            max_seq_len=max_seq_len,
+            num_main_cache_pages=n_pages,
+            num_compressed_cache_pages=n_pages,
+            q_heads=16,
+            kv_heads=2,
+            lsb_bits=4,
+            single_token_per_request=False,
+            position_axes=1,
+            kv_dtype=torch.bfloat16,
+        )
+        pop_b, _, _ = _build_binding(pop_caps, rope_table_rows=max_seq_len + rope_offset + 128)
+        pop_b.main_block_table.copy_(binding.main_block_table)
+        pop_b.compressed_block_table.copy_(binding.compressed_block_table)
+        pop_b.index_q_norm_weight.copy_(binding.index_q_norm_weight)
+        pop_b.index_k_norm_weight.copy_(binding.index_k_norm_weight)
+        pop_b.rope_cos.copy_(binding.rope_cos)
+        pop_b.rope_sin.copy_(binding.rope_sin)
+        _populate_history_via_cache_only(pop_b, [k_seq[:init_len]], [rope_seq[:init_len]])
+        binding.isoindex_msb.copy_(pop_b.isoindex_msb)
+        binding.isoindex_lsb.copy_(pop_b.isoindex_lsb)
+        binding.isoindex_scale.copy_(pop_b.isoindex_scale)
+        binding.raw_k_ring.copy_(pop_b.raw_k_ring)
+        binding.raw_logical_positions.copy_(pop_b.raw_logical_positions)
+        binding.raw_rope_positions.copy_(pop_b.raw_rope_positions)
+        binding.raw_interval_start_positions.copy_(pop_b.raw_interval_start_positions)
+    else:
+        _populate_history_via_cache_only(binding, [k_seq[:init_len]], [rope_seq[:init_len]])
+
+    # Choose live query rope position = target_base + rope_offset (EXACTLY matching group 549's first rope pos!)
+    # while logical query_position = init_len (far from target_base if rope_offset were ignored).
+    rows = 1 if single_token_per_request else 72
+    q_pos = torch.arange(init_len, init_len + rows, dtype=torch.int64, device=device)
+    # Give every query row the exact RoPE angle of group 549's first token!
+    q_rope = torch.full((rows, 1), target_base + rope_offset, dtype=torch.int64, device=device)
+    if single_token_per_request:
+        # Note: token 2199 itself closes group 549 (g_first = 2196, already stored in raw_rope_positions with 2196+rope_offset).
+        live_k = k_seq[init_len : init_len + rows]
+    else:
+        live_k = k_seq[init_len : init_len + rows]
+
+    # Query aligned in rotary dims [0:64] -> huge positive dot product ONLY if Q & K both use rope_positions!
+    iq = torch.zeros((rows, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    iq[:, :, :64] = 3.0
+    query = torch.randn((rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device) * 0.2
+
+    isoindex.run(
+        binding,
+        query=query,
+        index_query=iq,
+        raw_index_key=live_k,
+        request_ids=torch.zeros((rows,), dtype=torch.int64, device=device),
+        query_positions=q_pos,
+        rope_positions=q_rope,
+        sequence_lengths=torch.tensor([init_len + rows], dtype=torch.int32, device=device),
+        query_start_loc=torch.tensor([0, rows], dtype=torch.int32, device=device),
+        num_accepted_tokens=torch.ones((1,), dtype=torch.int32, device=device),
+        is_prefilling=torch.tensor([not single_token_per_request], dtype=torch.bool, device=device),
+    )
+    torch.cuda.synchronize(device)
+
+    for row in (0, rows - 1):
+        sel_groups = _selected_groups_from_positions(binding.selected_positions[row])
+        assert target_group in sel_groups.tolist(), (
+            f"planted RoPE-offset target group {target_group} missing in row {row} "
+            f"(single_token={single_token_per_request})"
+        )
+
+    # Also verify select_groups() respects offset rope_positions.
+    local_sel = isoindex.select_groups(
+        binding,
+        index_query=iq,
+        request_ids=torch.zeros((rows,), dtype=torch.int64, device=device),
+        query_positions=q_pos,
+        rope_positions=q_rope,
+        sequence_lengths=torch.tensor([init_len + rows], dtype=torch.int32, device=device),
+    )
+    torch.cuda.synchronize(device)
+    for row in (0, rows - 1):
+        assert target_group in local_sel.group_ids[row].tolist()
+
+
+def test_unmapped_pages_boundaries_padded_rows_int32_and_strided():
+    """Cover unmapped -1 pages, G_b<=512/==512/==513, odd rows, padded sentinels, int32 reqs, strided Q/K, short rope_cos."""
+    device = _require_isoindex_device()
+    torch.manual_seed(303)
+
+    max_batch = 2
+    max_q_rows = 72
+    max_seq_len = 2560  # 640 groups, 20 pages
+    n_pages = 40
+
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=max_q_rows,
+        max_seq_len=max_seq_len,
+        num_main_cache_pages=n_pages,
+        num_compressed_cache_pages=n_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=False,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    # Use int32 request_ids and strided index_query/raw_index_key via invocation descriptors,
+    # plus short rope_cos (shape[0] < max_seq_len) to exercise RoPE bounds checks.
+    iq_row_stride = INDEX_HEADS * INDEX_HEAD_DIM + 64
+    ik_row_stride = INDEX_HEAD_DIM + 32
+    binding, _, _ = _build_binding(
+        caps,
+        rope_table_rows=1024,  # Deliberately < max_seq_len=2560!
+        invocation_overrides={
+            "request_ids": {"dtype": "int32", "strides": (1,)},
+            "index_query": {"dtype": "bfloat16", "strides": (iq_row_stride, INDEX_HEAD_DIM, 1)},
+            "raw_index_key": {"dtype": "bfloat16", "strides": (ik_row_stride, 1)},
+        },
+    )
+    _assign_contiguous_pages(binding, [max_seq_len, max_seq_len])
+
+    # Mark logical pages 2 and 5 of req 0 as UNMAPPED (-1) in compressed_block_table!
+    unmapped_pages = {2, 5}
+    for lp in unmapped_pages:
+        binding.compressed_block_table[0, lp] = -1
+    unmapped_groups = {lp * PAGE_SIZE_GROUPS + off for lp in unmapped_pages for off in range(PAGE_SIZE_GROUPS)}
+
+    # Populate non-zero bit-plane cache across mapped pages.
+    k0 = (torch.randn((2200, INDEX_HEAD_DIM), device=device) * 0.5).to(torch.bfloat16)
+    k1 = (torch.randn((2060, INDEX_HEAD_DIM), device=device) * 0.5).to(torch.bfloat16)
+    rp0 = torch.arange(2200, dtype=torch.int64, device=device)[:, None]
+    rp1 = torch.arange(2060, dtype=torch.int64, device=device)[:, None]
+
+    # Helper to create strided Q/K views matching declared ABI.
+    def _strided_qk(rows: int, k_data: torch.Tensor):
+        iq_buf = torch.randn((rows, iq_row_stride), dtype=torch.bfloat16, device=device) * 0.5
+        iq_view = iq_buf.as_strided((rows, INDEX_HEADS, INDEX_HEAD_DIM), (iq_row_stride, INDEX_HEAD_DIM, 1))
+        ik_buf = torch.zeros((rows, ik_row_stride), dtype=torch.bfloat16, device=device)
+        ik_view = ik_buf.as_strided((rows, INDEX_HEAD_DIM), (ik_row_stride, 1))
+        ik_view.copy_(k_data)
+        return iq_view, ik_view
+
+    # Ingest in chunks of 64 via cache_only.
+    for req_id, (k_seq, rp_seq) in enumerate(((k0, rp0), (k1, rp1))):
+        L = k_seq.shape[0]
+        for s in range(0, L, 64):
+            e = min(L, s + 64)
+            cnt = e - s
+            iq_v, ik_v = _strided_qk(cnt, k_seq[s:e])
+            qsl = torch.zeros((max_batch + 1,), dtype=torch.int32, device=device)
+            qsl[req_id + 1 :] = cnt
+            seql = torch.zeros((max_batch,), dtype=torch.int32, device=device)
+            seql[req_id] = e
+            isoindex.run(
+                binding,
+                query=torch.zeros((cnt, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device),
+                index_query=iq_v,
+                raw_index_key=ik_v,
+                request_ids=torch.full((cnt,), req_id, dtype=torch.int32, device=device),
+                query_positions=torch.arange(s, e, dtype=torch.int64, device=device),
+                rope_positions=rp_seq[s:e],
+                sequence_lengths=seql,
+                query_start_loc=qsl,
+                num_accepted_tokens=torch.ones((max_batch,), dtype=torch.int32, device=device),
+                is_prefilling=torch.ones((max_batch,), dtype=torch.bool, device=device),
+                cache_only=True,
+            )
+
+    # Test 1: Decode selector (rows=7, not divisible by 16) covering:
+    # - row 0: G_b < 512 (pos=500 -> 125 groups + 1 tail token)
+    # - row 1: G_b == 512 exact (pos=2047 -> 512 groups + 0 tail)
+    # - row 2: G_b == 512 + 3 tail (pos=2050 -> 512 groups + 3 tail)
+    # - row 3: G_b == 513 (pos=2051 -> 513 groups, enters Pass1!)
+    # - row 4: req 0 with unmapped pages (pos=2199 -> 550 groups, pages 2 & 5 unmapped)
+    # - row 5, 6: padded sentinel rows (request_ids=-1, query_positions=-1)!
+    rows = 7
+    iq_v, ik_v = _strided_qk(rows, torch.zeros((rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device))
+    req_ids = torch.tensor([1, 1, 1, 1, 0, -1, -1], dtype=torch.int32, device=device)
+    q_pos = torch.tensor([500, 2047, 2050, 2051, 2199, -1, -1], dtype=torch.int64, device=device)
+    r_pos = torch.tensor([[500], [2047], [2050], [2051], [2199], [-1], [-1]], dtype=torch.int64, device=device)
+    seql = torch.tensor([2200, 2060], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, 1, 5], dtype=torch.int32, device=device)
+    isoindex.run(
+        binding,
+        query=torch.randn((rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device) * 0.2,
+        index_query=iq_v,
+        raw_index_key=ik_v,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        query_start_loc=qsl,
+        num_accepted_tokens=torch.ones((max_batch,), dtype=torch.int32, device=device),
+        is_prefilling=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+        selection_only=True,
+    )
+    torch.cuda.synchronize(device)
+
+    # Row 0 (G_b = 125, tail = 500): groups 0..124 then -1, tail [500, -1, -1].
+    assert _selected_groups_from_positions(binding.selected_positions[0])[:125].tolist() == list(range(125))
+    assert (binding.selected_positions[0, 500:2048] == -1).all()
+    assert binding.selected_positions[0, 2048:2051].tolist() == [500, -1, -1]
+    # Row 1 (G_b = 512, 0 tail): groups 0..511, tail [-1, -1, -1].
+    assert _selected_groups_from_positions(binding.selected_positions[1]).tolist() == list(range(512))
+    assert binding.selected_positions[1, 2048:2051].tolist() == [-1, -1, -1]
+    # Row 2 (G_b = 512, 3 tail): groups 0..511, tail [2048, 2049, 2050].
+    assert _selected_groups_from_positions(binding.selected_positions[2]).tolist() == list(range(512))
+    assert binding.selected_positions[2, 2048:2051].tolist() == [2048, 2049, 2050]
+    # Row 3 (G_b = 513): 512 unique valid groups in [0, 513), tail [-1, -1, -1].
+    g3 = _selected_groups_from_positions(binding.selected_positions[3]).tolist()
+    assert len(set(g3)) == 512 and all(0 <= g < 513 for g in g3)
+    # Row 4 (req 0 with unmapped pages 2 and 5): ZERO unmapped groups selected!
+    g4 = [g for g in _selected_groups_from_positions(binding.selected_positions[4]).tolist() if g >= 0]
+    assert len(g4) == 550 - len(unmapped_groups)  # Only 486 mapped groups exist out of 550!
+    assert not (set(g4) & unmapped_groups)
+    # Rows 5 & 6 (padded sentinels): all -1.
+    assert (binding.selected_positions[5] == -1).all()
+    assert (binding.selected_positions[6] == -1).all()
+
+    # Test 2: Prefill Pass1Quad path (rows=70 > 64) with unmapped pages on req 0!
+    q_rows = 70
+    iq_q, ik_q = _strided_qk(q_rows, torch.zeros((q_rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device))
+    req_q = torch.zeros((q_rows,), dtype=torch.int32, device=device)
+    req_q[-2:] = -1
+    pos_q = torch.full((q_rows,), 2199, dtype=torch.int64, device=device)
+    pos_q[-2:] = -1
+    isoindex.run(
+        binding,
+        query=torch.zeros((q_rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device),
+        index_query=iq_q,
+        raw_index_key=ik_q,
+        request_ids=req_q,
+        query_positions=pos_q,
+        rope_positions=pos_q[:, None],
+        sequence_lengths=seql,
+        query_start_loc=torch.tensor([0, q_rows - 2, q_rows - 2], dtype=torch.int32, device=device),
+        num_accepted_tokens=torch.ones((max_batch,), dtype=torch.int32, device=device),
+        is_prefilling=torch.zeros((max_batch,), dtype=torch.bool, device=device),
+        selection_only=True,
+    )
+    torch.cuda.synchronize(device)
+    for row in (0, 33, 67):
+        g_row = [g for g in _selected_groups_from_positions(binding.selected_positions[row]).tolist() if g >= 0]
+        assert len(g_row) == 550 - len(unmapped_groups)
+        assert not (set(g_row) & unmapped_groups)
+    assert (binding.selected_positions[68] == -1).all()
+    assert (binding.selected_positions[69] == -1).all()
+
+
+def test_sentinel_overrides_validation_and_alias_contracts():
+    """Verify pre-sanitized iso_* parity and fail-closed validation/aliasing/alignment checks."""
+    device = _require_isoindex_device()
+    torch.manual_seed(404)
+
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=4,
+        max_raw_state_slots=4,
+        max_q_rows=4,
+        max_seq_len=2560,
+        num_main_cache_pages=80,
+        num_compressed_cache_pages=80,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=True,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    binding, _, declaration = _build_binding(caps)
+    _assign_contiguous_pages(binding, [2560, 2560, 2560, 2560])
+
+    rows = 4
+    query = torch.randn((rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device) * 0.2
+    iq = torch.randn((rows, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.5
+    ik = torch.randn((rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.5
+    req_ids = torch.tensor([0, 1, -1, -1], dtype=torch.int64, device=device)
+    q_pos = torch.tensor([10, 11, -1, -1], dtype=torch.int64, device=device)
+    r_pos = q_pos[:, None].contiguous()
+    seql = torch.tensor([11, 12, 0, 0], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32, device=device)
+    acc = torch.ones((4,), dtype=torch.int32, device=device)
+    pref = torch.zeros((4,), dtype=torch.bool, device=device)
+
+    out_auto = isoindex.run(
+        binding,
+        query=query,
+        index_query=iq,
+        raw_index_key=ik,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        query_start_loc=qsl,
+        num_accepted_tokens=acc,
+        is_prefilling=pref,
+    ).clone()
+    sel_auto = binding.selected_positions[:rows].clone()
+
+    iso_req = torch.tensor([0, 1, 4, 4], dtype=torch.int64, device=device)
+    iso_pos = torch.tensor([10, 11, 0, 0], dtype=torch.int64, device=device)
+    iso_seq = torch.tensor([11, 12, 0, 0, 0], dtype=torch.int32, device=device)
+    iso_raw = torch.tensor([0, 1, 2, 3, -1], dtype=torch.int64, device=device)
+    out_pre = isoindex.run(
+        binding,
+        query=query,
+        index_query=iq,
+        raw_index_key=ik,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        query_start_loc=qsl,
+        num_accepted_tokens=acc,
+        is_prefilling=pref,
+        iso_request_ids=iso_req,
+        iso_query_positions=iso_pos,
+        iso_sequence_lengths=iso_seq,
+        iso_raw_state_slot_ids=iso_raw,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(binding.selected_positions[:rows], sel_auto)
+    assert torch.equal(out_pre, out_auto)
+
+    # Partial iso_* overrides fail closed.
+    with pytest.raises(ValueError, match="sentinel metadata overrides"):
+        isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+            iso_request_ids=iso_req,
+        )
+
+    # Missing iso_raw_state_slot_ids on hero_fused_decode fails closed.
+    with pytest.raises(ValueError, match="iso_raw_state_slot_ids"):
+        isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+            iso_request_ids=iso_req,
+            iso_query_positions=iso_pos,
+            iso_sequence_lengths=iso_seq,
+        )
+
+    # Wrong dtype or short length fails closed.
+    with pytest.raises((TypeError, ValueError)):
+        isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+            iso_request_ids=iso_req.to(torch.int32),
+            iso_query_positions=iso_pos,
+            iso_sequence_lengths=iso_seq,
+            iso_raw_state_slot_ids=iso_raw,
+        )
+    with pytest.raises(ValueError, match="length at least"):
+        isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+            iso_request_ids=iso_req,
+            iso_query_positions=iso_pos,
+            iso_sequence_lengths=iso_seq[:4],
+            iso_raw_state_slot_ids=iso_raw,
+        )
+
+    # Aliasing mutable output with read-only query fails closed.
+    with pytest.raises(ValueError, match="overlap"):
+        isoindex.run(
+            binding,
+            query=binding.output[:rows],
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+        )
+
+    # Misaligned isoindex_lsb fails closed in bind().
+    unaligned_buf = torch.zeros(
+        (binding.isoindex_lsb.numel() + 16,), dtype=torch.uint8, device=device
+    )
+    bad_lsb = unaligned_buf[1 : 1 + binding.isoindex_lsb.numel()].view_as(binding.isoindex_lsb)
+    with pytest.raises(ValueError, match="8-byte aligned"):
+        isoindex.bind(
+            declaration,
+            scratch=binding.scratch,
+            main_k_cache=binding.main_k_cache,
+            main_v_cache=binding.main_v_cache,
+            main_block_table=binding.main_block_table,
+            isoindex_msb=binding.isoindex_msb,
+            isoindex_lsb=bad_lsb,
+            isoindex_scale=binding.isoindex_scale,
+            compressed_block_table=binding.compressed_block_table,
+            raw_k_ring=binding.raw_k_ring,
+            raw_logical_positions=binding.raw_logical_positions,
+            raw_rope_positions=binding.raw_rope_positions,
+            raw_interval_start_positions=binding.raw_interval_start_positions,
+            raw_state_slot_ids=binding.raw_state_slot_ids,
+            index_q_norm_weight=binding.index_q_norm_weight,
+            index_k_norm_weight=binding.index_k_norm_weight,
+            rope_cos=binding.rope_cos,
+            rope_sin=binding.rope_sin,
+            gauge=binding.gauge,
+            tables=binding.tables,
+            output=binding.output,
+            selected_positions=binding.selected_positions,
+        )
+
+
+def test_execution_modes_and_stream_overlap():
+    """Verify selection_only, select_groups + run_sharded_attention, and selection_stream overlap."""
+    device = _require_isoindex_device()
+    torch.manual_seed(505)
+
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=1,
+        max_raw_state_slots=1,
+        max_q_rows=72,
+        max_seq_len=2560,
+        num_main_cache_pages=20,
+        num_compressed_cache_pages=20,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=False,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    binding, _, declaration = _build_binding(caps)
+    _assign_contiguous_pages(binding, [2560])
+
+    k_seq = (torch.randn((2400, INDEX_HEAD_DIM), device=device) * 0.5).to(torch.bfloat16)
+    rp_seq = torch.arange(2400, dtype=torch.int64, device=device)[:, None]
+    _populate_history_via_cache_only(binding, [k_seq[:2200]], [rp_seq[:2200]])
+
+    for rows in (4, 72):
+        query = (torch.randn((rows, caps.q_heads, caps.head_dim), device=device) * 0.25).to(torch.bfloat16)
+        iq = (torch.randn((rows, INDEX_HEADS, INDEX_HEAD_DIM), device=device) * 0.5).to(torch.bfloat16)
+        ik = k_seq[2200 : 2200 + rows]
+        req_ids = torch.zeros((rows,), dtype=torch.int64, device=device)
+        q_pos = torch.arange(2200, 2200 + rows, dtype=torch.int64, device=device)
+        r_pos = rp_seq[2200 : 2200 + rows]
+        seql = torch.tensor([2200 + rows], dtype=torch.int32, device=device)
+        qsl = torch.tensor([0, rows], dtype=torch.int32, device=device)
+        acc = torch.ones((1,), dtype=torch.int32, device=device)
+        pref = torch.ones((1,), dtype=torch.bool, device=device)
+
+        # selection_only leaves output untouched.
+        binding.output.fill_(7.0)
+        res_sel = isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+            selection_only=True,
+        )
+        assert res_sel is None
+        assert bool((binding.output == 7.0).all().item())
+        sel_after_run = binding.selected_positions[:rows].clone()
+
+        # select_groups matches selected groups from run() and run_sharded_attention matches Stage 2.
+        local_sel = isoindex.select_groups(
+            binding,
+            index_query=iq,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+        )
+        assert local_sel.group_ids.shape == (rows, BUDGET_GROUPS)
+        assert local_sel.scores is None
+        for r in (0, rows - 1):
+            g_run = set(_selected_groups_from_positions(sel_after_run[r]).tolist())
+            g_sel = set(local_sel.group_ids[r].tolist())
+            assert g_run == g_sel
+
+        out_sharded = isoindex.run_sharded_attention(
+            binding,
+            query=query,
+            request_ids=req_ids,
+            query_positions=q_pos,
+        ).clone()
+        out_full = isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+        ).clone()
+        torch.testing.assert_close(out_sharded, out_full, atol=1e-2, rtol=1e-2)
+
+    # Stream-overlapped binding with selection_stream + index_ready event.
+    sel_stream = torch.cuda.Stream(device=device)
+    overlap_binding = isoindex.bind(
+        declaration,
+        scratch=binding.scratch,
+        main_k_cache=binding.main_k_cache,
+        main_v_cache=binding.main_v_cache,
+        main_block_table=binding.main_block_table,
+        isoindex_msb=binding.isoindex_msb,
+        isoindex_lsb=binding.isoindex_lsb,
+        isoindex_scale=binding.isoindex_scale,
+        compressed_block_table=binding.compressed_block_table,
+        raw_k_ring=binding.raw_k_ring,
+        raw_logical_positions=binding.raw_logical_positions,
+        raw_rope_positions=binding.raw_rope_positions,
+        raw_interval_start_positions=binding.raw_interval_start_positions,
+        raw_state_slot_ids=binding.raw_state_slot_ids,
+        index_q_norm_weight=binding.index_q_norm_weight,
+        index_k_norm_weight=binding.index_k_norm_weight,
+        rope_cos=binding.rope_cos,
+        rope_sin=binding.rope_sin,
+        gauge=binding.gauge,
+        tables=binding.tables,
+        output=binding.output,
+        selected_positions=binding.selected_positions,
+        selection_stream=sel_stream,
+    )
+    rows = 4
+    query = (torch.randn((rows, caps.q_heads, caps.head_dim), device=device) * 0.25).to(torch.bfloat16)
+    iq = (torch.randn((rows, INDEX_HEADS, INDEX_HEAD_DIM), device=device) * 0.5).to(torch.bfloat16)
+    ik = k_seq[2200 : 2200 + rows]
+    req_ids = torch.zeros((rows,), dtype=torch.int64, device=device)
+    q_pos = torch.arange(2200, 2200 + rows, dtype=torch.int64, device=device)
+    r_pos = rp_seq[2200 : 2200 + rows]
+    seql = torch.tensor([2200 + rows], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, rows], dtype=torch.int32, device=device)
+    acc = torch.ones((1,), dtype=torch.int32, device=device)
+    pref = torch.ones((1,), dtype=torch.bool, device=device)
+
+    out_sync = isoindex.run(
+        binding,
+        query=query,
+        index_query=iq,
+        raw_index_key=ik,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        query_start_loc=qsl,
+        num_accepted_tokens=acc,
+        is_prefilling=pref,
+    ).clone()
+    sel_sync = binding.selected_positions[:rows].clone()
+    index_ready = torch.cuda.Event()
+    index_ready.record(torch.cuda.current_stream(device))
+    out_overlap = isoindex.run(
+        overlap_binding,
+        query=query,
+        index_query=iq,
+        raw_index_key=ik,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        query_start_loc=qsl,
+        num_accepted_tokens=acc,
+        is_prefilling=pref,
+        index_ready=index_ready,
+    ).clone()
+    sel_overlap = overlap_binding.selected_positions[:rows].clone()
+    torch.cuda.synchronize(device)
+    for r in range(rows):
+        assert sorted(sel_overlap[r].tolist()) == sorted(sel_sync[r].tolist())
+    # Atomic candidate compaction may permute the top-512 order, causing <=1 BF16 ULP summation drift.
+    torch.testing.assert_close(out_overlap, out_sync, atol=2e-3, rtol=2e-3)
+
+
+def test_freeze_clear_caches_and_cuda_graph_replay():
+    """Verify frozen session + clear_all_caches() execution and CUDA graph capture/replay parity."""
+    device = _require_isoindex_device()
+    torch.manual_seed(606)
+
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=4,
+        max_raw_state_slots=4,
+        max_q_rows=4,
+        max_seq_len=2560,
+        num_main_cache_pages=80,
+        num_compressed_cache_pages=80,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=True,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    binding, _, _ = _build_binding(caps, freeze_session=True)
+    _assign_contiguous_pages(binding, [2560, 2560, 2560, 2560])
+
+    # Populate distinct random bit-plane codes and scales, plus positive mean offset
+    # in mu_k_nope and iq so every group has a strictly positive distinct score (no exact-zero ties).
+    binding.isoindex_msb.random_(0, 256)
+    binding.isoindex_lsb.random_(0, 256)
+    binding.isoindex_scale.copy_(
+        torch.empty_like(binding.isoindex_scale, dtype=torch.float32)
+        .uniform_(0.2, 2.5)
+        .to(torch.float16)
+    )
+    binding.gauge.mu_k_nope.fill_(0.5)
+
+    # Clear process-local caches AFTER session.freeze()!
+    # The prepared plan must retain and execute its compiled Triton + CuTeDSL executables
+    # with zero recompilation and zero kernel-resolution-frozen errors.
+    isoindex.clear_caches()
+    evict_unretained(frozenset())
+
+    rows = 4
+    query = torch.randn((rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device) * 0.25
+    iq = (torch.randn((rows, INDEX_HEADS, INDEX_HEAD_DIM), device=device) * 0.5 + 0.4).to(torch.bfloat16)
+    ik = torch.randn((rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.5
+    req_ids = torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=device)
+    q_pos = torch.tensor([2203, 2211, 100, 2207], dtype=torch.int64, device=device)
+    r_pos = q_pos[:, None].contiguous()
+    seql = torch.tensor([2204, 2212, 101, 2208], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, 1, 2, 3, 4], dtype=torch.int32, device=device)
+    acc = torch.ones((4,), dtype=torch.int32, device=device)
+    pref = torch.zeros((4,), dtype=torch.bool, device=device)
+
+    with kernel_resolution_guard("isoindex-frozen-test"):
+        out_eager_1 = isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+        ).clone()
+
+        # Snapshot persistent cache state before graph capture so replay compares identical inputs.
+        snap = (
+            binding.isoindex_msb.clone(),
+            binding.isoindex_lsb.clone(),
+            binding.isoindex_scale.clone(),
+            binding.raw_k_ring.clone(),
+            binding.raw_logical_positions.clone(),
+            binding.raw_rope_positions.clone(),
+            binding.raw_interval_start_positions.clone(),
+        )
+
+        def _restore():
+            for dst, src in zip(
+                (
+                    binding.isoindex_msb,
+                    binding.isoindex_lsb,
+                    binding.isoindex_scale,
+                    binding.raw_k_ring,
+                    binding.raw_logical_positions,
+                    binding.raw_rope_positions,
+                    binding.raw_interval_start_positions,
+                ),
+                snap,
+                strict=True,
+            ):
+                dst.copy_(src)
+
+        graph = torch.cuda.CUDAGraph()
+        _resources().callback(graph.reset)
+        torch.cuda.synchronize(device)
+        with torch.cuda.graph(graph):
+            isoindex.run(
+                binding,
+                query=query,
+                index_query=iq,
+                raw_index_key=ik,
+                request_ids=req_ids,
+                query_positions=q_pos,
+                rope_positions=r_pos,
+                sequence_lengths=seql,
+                query_start_loc=qsl,
+                num_accepted_tokens=acc,
+                is_prefilling=pref,
+            )
+
+        # Replay on mutated inputs and compare against eager run from identical initial state.
+        query.copy_(torch.randn_like(query) * 0.25)
+        iq.copy_((torch.randn_like(iq, dtype=torch.float32) * 0.5 + 0.4).to(torch.bfloat16))
+        ik.copy_(torch.randn_like(ik) * 0.5)
+        q_pos.copy_(torch.tensor([2207, 2215, 103, 2211], dtype=torch.int64, device=device))
+        r_pos.copy_(q_pos[:, None])
+        seql.copy_(torch.tensor([2208, 2216, 104, 2212], dtype=torch.int32, device=device))
+
+        _restore()
+        graph.replay()
+        torch.cuda.synchronize(device)
+        out_graph = binding.output[:rows].clone()
+        sel_graph = binding.selected_positions[:rows].clone()
+
+        _restore()
+        out_eager_2 = isoindex.run(
+            binding,
+            query=query,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+        ).clone()
+        sel_eager_2 = binding.selected_positions[:rows].clone()
+        torch.cuda.synchronize(device)
+
+    assert torch.isfinite(out_eager_1).all()
+    for r in range(rows):
+        assert sorted(sel_graph[r].tolist()) == sorted(sel_eager_2[r].tolist())
+    torch.testing.assert_close(out_graph, out_eager_2, atol=2e-3, rtol=2e-3)

@@ -132,6 +132,8 @@ class IsoIndexGauge:
     rad128: torch.Tensor
 
     def __post_init__(self) -> None:
+        if not isinstance(self.mu_k_nope, torch.Tensor):
+            raise TypeError("IsoIndexGauge.mu_k_nope must be a torch.Tensor")
         dev0 = self.mu_k_nope.device
         for name in GAUGE_FIELDS:
             tensor = getattr(self, name)
@@ -201,14 +203,20 @@ class IsoIndexGauge:
         return obj
 
     def to(self, device: torch.device | str) -> IsoIndexGauge:
-        return IsoIndexGauge(
-            mu_k_nope=self.mu_k_nope.to(device).contiguous(),
-            gq_rope=self.gq_rope.to(device).contiguous(),
-            gk_rope=self.gk_rope.to(device).contiguous(),
-            GQ_nope=self.GQ_nope.to(device).contiguous(),
-            GK_nope=self.GK_nope.to(device).contiguous(),
-            rad128=self.rad128.to(device).contiguous(),
-        )
+        # Preserves already-validated bitwise symmetry without redundant GPU D2H syncs.
+        target = torch.device(device)
+        moved = {
+            name: getattr(self, name).to(device=target, dtype=torch.float32).contiguous()
+            for name in GAUGE_FIELDS
+        }
+        if target.type != "meta" and (
+            (moved["GQ_nope"].data_ptr() % 16) != 0
+            or (moved["GK_nope"].data_ptr() % 16) != 0
+        ):
+            raise ValueError(
+                "IsoIndexGauge.GQ_nope and GK_nope must be 16-byte aligned"
+            )
+        return IsoIndexGauge.from_validated(**moved)
 
     def as_dict(self) -> dict[str, torch.Tensor]:
         return {name: getattr(self, name) for name in GAUGE_FIELDS}
@@ -262,6 +270,8 @@ class IsoIndexMoments:
             or float(self.n_q) <= 0.0
         ):
             raise ValueError(f"IsoIndexMoments.n_q must be a finite positive float, got {self.n_q!r}")
+        if not isinstance(self.mu_k_nope, torch.Tensor):
+            raise TypeError("IsoIndexMoments.mu_k_nope must be a torch.Tensor")
         dev0 = self.mu_k_nope.device
         for name in MOMENT_TENSOR_FIELDS:
             tensor = getattr(self, name)
@@ -310,6 +320,14 @@ def compute_gauge_moments(
     weighted DSA) scales query rows before accumulating second moments so high-weight
     heads dominate ``cov_q_nope`` and ``q_pair``.
     """
+    if Q_fit.ndim < 1 or int(Q_fit.shape[-1]) != D_IDX:
+        raise ValueError(
+            f"Q_fit trailing dimension must be {D_IDX}, got shape {tuple(Q_fit.shape)}"
+        )
+    if K_fit.ndim < 1 or int(K_fit.shape[-1]) != D_IDX:
+        raise ValueError(
+            f"K_fit trailing dimension must be {D_IDX}, got shape {tuple(K_fit.shape)}"
+        )
     qf = Q_fit.reshape(-1, D_IDX).double()
     kf = K_fit.reshape(-1, D_IDX).double()
     n_k = float(kf.shape[0])
@@ -324,13 +342,26 @@ def compute_gauge_moments(
     k_pair = 0.5 * (k_r2[:32] + k_r2[32:])
 
     if q_weights is not None:
-        w = q_weights.reshape(-1).to(device=qf.device, dtype=torch.float64).abs()
+        if qf.shape[0] <= 0:
+            raise ValueError("Q_fit must contain at least one vector")
+        w_raw = q_weights.to(device=qf.device, dtype=torch.float64).abs()
+        prefix_shape = tuple(Q_fit.shape[:-1])
+        if w_raw.ndim == 1 and w_raw.numel() == qf.shape[0] and len(prefix_shape) != 1:
+            w = w_raw
+        else:
+            try:
+                w = torch.broadcast_to(w_raw, prefix_shape).reshape(-1)
+            except RuntimeError as exc:
+                raise ValueError(
+                    f"q_weights shape {tuple(q_weights.shape)} is not broadcastable "
+                    f"to Q_fit prefix shape {prefix_shape}"
+                ) from exc
         if w.shape[0] != qf.shape[0]:
             raise ValueError(f"q_weights length {w.shape[0]} != Q_fit rows {qf.shape[0]}")
         w2 = w * w
         n_q = float(w2.sum().item())
-        if n_q <= 0.0:
-            raise ValueError("q_weights must have positive squared norm")
+        if not math.isfinite(n_q) or n_q <= 0.0:
+            raise ValueError("q_weights must have finite positive squared norm")
         qw = qf * w.unsqueeze(-1)
         qn = qw[:, D_IDX_ROT:]
         cov_q_nope = (qn.T @ qn) / n_q
@@ -370,8 +401,14 @@ def merge_gauge_moments(
         raise ValueError("moments_list must be non-empty")
     if len(moments_list) == 1:
         if weights is not None:
-            if len(weights) != 1 or float(weights[0]) <= 0.0:
-                raise ValueError("weights must have one positive entry for a single moment")
+            if (
+                len(weights) != 1
+                or not math.isfinite(float(weights[0]))
+                or float(weights[0]) <= 0.0
+            ):
+                raise ValueError(
+                    "weights must have one finite positive entry for a single moment"
+                )
         return moments_list[0]
 
     dev = moments_list[0].mu_k_nope.device
@@ -491,6 +528,12 @@ def blend_domain_moments(
     if nope_weights is None:
         wn = None
     else:
+        unknown_nope = sorted(set(nope_weights) - set(domain_moments))
+        if unknown_nope:
+            raise ValueError(
+                f"nope_weights contains unknown domains {unknown_nope}; "
+                f"available domains are {doms}"
+            )
         wn = [float(nope_weights.get(d, 0.0)) for d in doms]
         if sum(wn) <= 0.0:
             raise ValueError(
@@ -501,6 +544,12 @@ def blend_domain_moments(
     if rope_weights is None:
         rope_m = merge_gauge_moments(ms, weights=None)
     else:
+        unknown_rope = sorted(set(rope_weights) - set(domain_moments))
+        if unknown_rope:
+            raise ValueError(
+                f"rope_weights contains unknown domains {unknown_rope}; "
+                f"available domains are {doms}"
+            )
         wr = [float(rope_weights.get(d, 0.0)) for d in doms]
         if sum(wr) <= 0.0:
             raise ValueError(
@@ -528,6 +577,15 @@ def fit_centered_bures_gauge_from_moments(
     device: torch.device | str | None = None,
 ) -> IsoIndexGauge:
     """Fit Mean-Centered Block Bures-Wasserstein dual gauge directly from ``IsoIndexMoments``."""
+    if (
+        not isinstance(reg_frac, (int, float))
+        or isinstance(reg_frac, bool)
+        or not math.isfinite(float(reg_frac))
+        or float(reg_frac) < 0.0
+    ):
+        raise ValueError(
+            f"reg_frac must be a finite non-negative float, got {reg_frac!r}"
+        )
     dev = torch.device(device) if device is not None else moments.mu_k_nope.device
     m = moments.to(dev)
 
@@ -666,17 +724,61 @@ def _extract_raw_layer_maps(path: Path) -> dict[int, dict[str, torch.Tensor]]:
         raise ValueError(
             f"IsoIndex gauge file {path} must deserialize to a mapping keyed by layer index"
         )
-    if "gauges" in payload and isinstance(payload["gauges"], Mapping):
-        payload = payload["gauges"]
+    for container_key in ("gauges", "moments"):
+        if container_key in payload and isinstance(payload[container_key], Mapping):
+            payload = payload[container_key]
+            break
     grouped = {}
     for raw_layer, entry in payload.items():
-        if not isinstance(entry, Mapping):
+        if raw_layer == "metadata" or not isinstance(entry, Mapping):
             continue
         layer_idx = _parse_layer_id(raw_layer)
         grouped[layer_idx] = dict(entry)
     if not grouped:
         raise ValueError(f"IsoIndex gauge file {path} contains no per-layer gauge entries")
     return grouped
+
+
+def _select_layers(
+    raw_layers: Mapping[int, Mapping[str, object]],
+    resolved: Path,
+    expected_layers: Iterable[int] | None,
+    *,
+    file_label: str,
+    missing_label: str,
+) -> tuple[int, ...]:
+    if expected_layers is None:
+        return tuple(sorted(raw_layers))
+    expected_tuple = tuple(int(layer) for layer in expected_layers)
+    missing = [layer for layer in expected_tuple if layer not in raw_layers]
+    if missing:
+        raise ValueError(f"{file_label} {resolved} is missing {missing_label} {missing}")
+    return expected_tuple
+
+
+def _atomic_write_tensors(
+    resolved: Path,
+    *,
+    safetensors_flat: dict[str, torch.Tensor] | None,
+    safetensors_meta: dict[str, str] | None,
+    pt_payload: object,
+) -> Path:
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _atomic_tmp_path(resolved)
+    try:
+        if resolved.suffix.lower() == ".safetensors":
+            from safetensors.torch import save_file
+
+            assert safetensors_flat is not None
+            save_file(safetensors_flat, str(tmp), metadata=safetensors_meta)
+        else:
+            torch.save(pt_payload, str(tmp))
+        os.replace(tmp, resolved)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return resolved
 
 
 def load_gauges(
@@ -691,16 +793,13 @@ def load_gauges(
     if not resolved.is_file():
         raise FileNotFoundError(f"IsoIndex gauge file does not exist: {resolved}")
     raw_layers = _extract_raw_layer_maps(resolved)
-    if expected_layers is not None:
-        expected_tuple = tuple(int(layer) for layer in expected_layers)
-        missing = [layer for layer in expected_tuple if layer not in raw_layers]
-        if missing:
-            raise ValueError(
-                f"IsoIndex gauge file {resolved} is missing QSA layers {missing}"
-            )
-        target_layers = expected_tuple
-    else:
-        target_layers = tuple(sorted(raw_layers))
+    target_layers = _select_layers(
+        raw_layers,
+        resolved,
+        expected_layers,
+        file_label="IsoIndex gauge file",
+        missing_label="QSA layers",
+    )
 
     result: dict[int, IsoIndexGauge] = {}
     for layer_idx in target_layers:
@@ -770,48 +869,45 @@ def save_gauges(
     if not gauges:
         raise ValueError("save_gauges requires at least one layer gauge")
     resolved = Path(path)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    ordered_layers = sorted(int(li) for li in gauges.keys())
+    ordered_items = sorted(gauges.items(), key=lambda item: int(item[0]))
+    ordered_layers = [int(li) for li, _ in ordered_items]
     cpu_gauges: dict[int, IsoIndexGauge] = {}
-    for li in ordered_layers:
-        raw_g = gauges[li]
+    for raw_key, raw_g in ordered_items:
+        li = int(raw_key)
         if not isinstance(raw_g, IsoIndexGauge):
-            raise TypeError(f"save_gauges layer {li} must be IsoIndexGauge, got {type(raw_g).__name__}")
+            raise TypeError(
+                f"save_gauges layer {li} must be IsoIndexGauge, got {type(raw_g).__name__}"
+            )
         cpu_g = raw_g if raw_g.mu_k_nope.device.type == "cpu" else raw_g.to("cpu")
         validate_gauge_numerics(
             cpu_g, layer_label=f"layer {li}", max_dual_error=max_dual_error
         )
         cpu_gauges[li] = cpu_g
 
-    tmp = _atomic_tmp_path(resolved)
-    try:
-        if resolved.suffix.lower() == ".safetensors":
-            from safetensors.torch import save_file
-
-            flat: dict[str, torch.Tensor] = {}
-            for li in ordered_layers:
-                g = cpu_gauges[li]
-                for fld in GAUGE_FIELDS:
-                    flat[f"layer_{li}.{fld}"] = getattr(g, fld).detach().contiguous()
-            meta = {
-                "format": GAUGE_FORMAT_VERSION,
-                "layers": ",".join(str(li) for li in ordered_layers),
-            }
-            if metadata:
-                meta.update({str(k): str(v) for k, v in metadata.items()})
-            save_file(flat, str(tmp), metadata=meta)
-        else:
-            payload = {
-                li: {fld: getattr(cpu_gauges[li], fld).detach().contiguous() for fld in GAUGE_FIELDS}
-                for li in ordered_layers
-            }
-            torch.save(payload, str(tmp))
-        os.replace(tmp, resolved)
-    except BaseException:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
-    return resolved
+    if resolved.suffix.lower() == ".safetensors":
+        flat = {
+            f"layer_{li}.{fld}": getattr(cpu_gauges[li], fld).detach().contiguous()
+            for li in ordered_layers
+            for fld in GAUGE_FIELDS
+        }
+        meta = {
+            "format": GAUGE_FORMAT_VERSION,
+            "layers": ",".join(str(li) for li in ordered_layers),
+            **({str(k): str(v) for k, v in metadata.items()} if metadata else {}),
+        }
+        return _atomic_write_tensors(
+            resolved, safetensors_flat=flat, safetensors_meta=meta, pt_payload=None
+        )
+    payload = {
+        li: {
+            fld: getattr(cpu_gauges[li], fld).detach().contiguous()
+            for fld in GAUGE_FIELDS
+        }
+        for li in ordered_layers
+    }
+    return _atomic_write_tensors(
+        resolved, safetensors_flat=None, safetensors_meta=None, pt_payload=payload
+    )
 
 
 def save_moments(
@@ -824,58 +920,57 @@ def save_moments(
     if not moments:
         raise ValueError("save_moments requires at least one layer")
     resolved = Path(path)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    ordered_layers = sorted(int(li) for li in moments.keys())
+    ordered_items = sorted(moments.items(), key=lambda item: int(item[0]))
+    ordered_layers = [int(li) for li, _ in ordered_items]
     cpu_moments: dict[int, IsoIndexMoments] = {}
-    for li in ordered_layers:
-        raw_m = moments[li]
+    for raw_key, raw_m in ordered_items:
+        li = int(raw_key)
         if not isinstance(raw_m, IsoIndexMoments):
-            raise TypeError(f"save_moments layer {li} must be IsoIndexMoments, got {type(raw_m).__name__}")
+            raise TypeError(
+                f"save_moments layer {li} must be IsoIndexMoments, got {type(raw_m).__name__}"
+            )
         cpu_m = raw_m if raw_m.mu_k_nope.device.type == "cpu" else raw_m.to("cpu")
         for fld in MOMENT_TENSOR_FIELDS:
             if not bool(torch.isfinite(getattr(cpu_m, fld)).all().item()):
                 raise ValueError(f"IsoIndexMoments layer {li}.{fld} contains NaN or Inf")
         cpu_moments[li] = cpu_m
 
-    tmp = _atomic_tmp_path(resolved)
-    try:
-        if resolved.suffix.lower() == ".safetensors":
-            from safetensors.torch import save_file
-
-            flat: dict[str, torch.Tensor] = {}
-            for li in ordered_layers:
-                m = cpu_moments[li]
-                for fld in MOMENT_TENSOR_FIELDS:
-                    flat[f"layer_{li}.{fld}"] = getattr(m, fld).detach().to(dtype=torch.float64).contiguous()
-                flat[f"layer_{li}.counts"] = torch.tensor(
-                    [float(m.n_k), float(m.n_q)], dtype=torch.float64
+    if resolved.suffix.lower() == ".safetensors":
+        flat: dict[str, torch.Tensor] = {}
+        for li in ordered_layers:
+            m = cpu_moments[li]
+            for fld in MOMENT_TENSOR_FIELDS:
+                flat[f"layer_{li}.{fld}"] = (
+                    getattr(m, fld).detach().to(dtype=torch.float64).contiguous()
                 )
-            meta = {
-                "format": MOMENTS_FORMAT_VERSION,
-                "layers": ",".join(str(li) for li in ordered_layers),
-            }
-            if metadata:
-                meta.update({str(k): str(v) for k, v in metadata.items()})
-            save_file(flat, str(tmp), metadata=meta)
-        else:
-            payload = {
-                li: {
-                    "n_k": float(cpu_moments[li].n_k),
-                    "n_q": float(cpu_moments[li].n_q),
-                    **{
-                        fld: getattr(cpu_moments[li], fld).detach().to(dtype=torch.float64).contiguous()
-                        for fld in MOMENT_TENSOR_FIELDS
-                    },
-                }
-                for li in ordered_layers
-            }
-            torch.save(payload, str(tmp))
-        os.replace(tmp, resolved)
-    except BaseException:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-        raise
-    return resolved
+            flat[f"layer_{li}.counts"] = torch.tensor(
+                [float(m.n_k), float(m.n_q)], dtype=torch.float64
+            )
+        meta = {
+            "format": MOMENTS_FORMAT_VERSION,
+            "layers": ",".join(str(li) for li in ordered_layers),
+            **({str(k): str(v) for k, v in metadata.items()} if metadata else {}),
+        }
+        return _atomic_write_tensors(
+            resolved, safetensors_flat=flat, safetensors_meta=meta, pt_payload=None
+        )
+    payload = {
+        li: {
+            "n_k": float(cpu_moments[li].n_k),
+            "n_q": float(cpu_moments[li].n_q),
+            **{
+                fld: getattr(cpu_moments[li], fld)
+                .detach()
+                .to(dtype=torch.float64)
+                .contiguous()
+                for fld in MOMENT_TENSOR_FIELDS
+            },
+        }
+        for li in ordered_layers
+    }
+    return _atomic_write_tensors(
+        resolved, safetensors_flat=None, safetensors_meta=None, pt_payload=payload
+    )
 
 
 def load_moments(
@@ -889,16 +984,13 @@ def load_moments(
     if not resolved.is_file():
         raise FileNotFoundError(f"IsoIndex moments file does not exist: {resolved}")
     raw_layers = _extract_raw_layer_maps(resolved)
-    if expected_layers is not None:
-        expected_tuple = tuple(int(layer) for layer in expected_layers)
-        missing = [layer for layer in expected_tuple if layer not in raw_layers]
-        if missing:
-            raise ValueError(
-                f"IsoIndex moments file {resolved} is missing layers {missing}"
-            )
-        target_layers = expected_tuple
-    else:
-        target_layers = tuple(sorted(raw_layers))
+    target_layers = _select_layers(
+        raw_layers,
+        resolved,
+        expected_layers,
+        file_label="IsoIndex moments file",
+        missing_label="layers",
+    )
 
     target_device = torch.device(device)
     result: dict[int, IsoIndexMoments] = {}

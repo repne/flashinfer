@@ -24,16 +24,14 @@ from ..qsa._sparse_gqa_cute_config import (
     MIN_SELECTION_WIDTH as _QWEN_CUTE_MIN_SELECTION_WIDTH,
     NUM_SPLITS as _QWEN_CUTE_NUM_SPLITS,
     is_qwen_geometry,
-    split_row_limit,
 )
 from ..qsa._tuning import (
     _active_sm_count,
+    _distinct_split_caps,
+    _force_direct_4warps,
     _validate_attention_splits,
     _validate_score_workspace_bytes,
 )
-
-_DIRECT_4WARP_CAPABILITIES = frozenset({(12, 0), (12, 1)})
-_DIRECT_4WARP_KV_DTYPES = frozenset({"bfloat16", "float8_e4m3fn"})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -157,20 +155,6 @@ class IsoIndexConfig:
             "sparse_gqa_direct_kv_warps": self.sparse_gqa_direct_kv_warps,
             "sparse_gqa_split_cta_cap": self.sparse_gqa_split_cta_cap,
         }
-
-
-def _force_direct_4warps(
-    query: IsoIndexQuery,
-    device: DeviceIdentity | None,
-) -> bool:
-    return (
-        getattr(device, "compute_capability", None) in _DIRECT_4WARP_CAPABILITIES
-        and not query.selected_forward_fp8
-        and query.attention_splits == 0
-        and query.kv_dtype in _DIRECT_4WARP_KV_DTYPES
-        and query.q_heads // query.kv_heads <= 16
-        and query.max_q_rows > split_row_limit(query.kv_heads)
-    )
 
 
 def _default_config(
@@ -360,7 +344,11 @@ def _validate_query(
     for name, dtypes in expected_dtypes.items():
         if operands[name]["dtype"] not in dtypes:
             raise ValueError(f"IsoIndex {name} ABI dtype is unsupported")
-    if not isinstance(query.rms_norm_eps, float) or not query.rms_norm_eps > 0:
+    if (
+        not isinstance(query.rms_norm_eps, float)
+        or not math.isfinite(query.rms_norm_eps)
+        or not query.rms_norm_eps > 0
+    ):
         raise ValueError("IsoIndex RMS normalization epsilon must be positive")
 
 
@@ -397,35 +385,6 @@ def _encode_query(query: IsoIndexQuery) -> dict[str, object]:
     return {
         name: value for name, value in query.to_dict().items() if name in _KEY_FIELDS
     }
-
-
-def _distinct_split_caps(
-    query: IsoIndexQuery,
-    default_cap: int,
-    sm_count: int,
-) -> tuple[int, ...]:
-    from ..qsa._contract import _qwen_row_splits
-
-    max_split_rows = min(query.max_q_rows, split_row_limit(query.kv_heads))
-    two_wave = 2 * sm_count
-    four_wave = 4 * sm_count
-    ordered_caps = (
-        (default_cap, 0, two_wave, four_wave)
-        if default_cap in (0, two_wave, four_wave)
-        else (default_cap, 0, four_wave)
-    )
-    seen_schedules: set[tuple[int, ...]] = set()
-    distinct: list[int] = []
-    for cap in ordered_caps:
-        schedule = tuple(
-            _qwen_row_splits(rows, query.kv_heads, split_cta_cap=cap)
-            for rows in range(1, max_split_rows + 1)
-        )
-        if schedule in seen_schedules:
-            continue
-        seen_schedules.add(schedule)
-        distinct.append(cap)
-    return tuple(sorted(distinct))
 
 
 def _parameters(query: IsoIndexQuery, device: DeviceIdentity | None) -> ParameterSpace:

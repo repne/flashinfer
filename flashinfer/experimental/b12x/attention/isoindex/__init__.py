@@ -48,7 +48,7 @@ META = OpMeta(
     ),
     dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k", "nvfp4_4o6kv"),
     recipes=("isoindex_sparse_gqa",),
-    requires=("triton", "cutlass"),
+    requires=("triton",),
     provenance=Provenance(
         repo="https://github.com/repne/isoindex",
         commit="7aae361288fccd467d4a367b6889e9afc90dcc46ca47534803f7d3bcb799ae3e",

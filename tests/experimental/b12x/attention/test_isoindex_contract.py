@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import multiprocessing
+import os
 from pathlib import Path
 
 import pytest
@@ -23,7 +25,6 @@ from b12x.attention.isoindex._contract import (
 from b12x.attention.isoindex._gauges import (
     GAUGE_FIELDS,
     GAUGE_FORMAT_VERSION,
-    GAUGE_SHAPES,
     MOMENTS_FORMAT_VERSION,
     MOMENT_TENSOR_FIELDS,
     IsoIndexGauge,
@@ -192,14 +193,60 @@ def test_plan_declaration_and_scratch_layout_alignment():
     ):
         assert getattr(layout, field_name) % 256 == 0, field_name
 
-    # Verify non-overlapping scratch regions inside total_nbytes.
+    # Verify pairwise non-overlapping scratch regions inside total_nbytes.
+    ws_rows = layout.workspace_q_rows
+    bg = layout.max_batch_groups
+    dummy_rows = min(ws_rows, max(1, bg // caps.max_groups))
+    intervals = [
+        ("q_tilde", layout.q_tilde_offset, ws_rows * 4 * 128 * 4),
+        ("q_fp8", layout.q_fp8_offset, ws_rows * 4 * 128 * 1),
+        ("q_meta", layout.q_meta_offset, ws_rows * 28 * 4),
+        ("hist_L", layout.hist_L_offset, ws_rows * 1024 * 4),
+        ("hist_U", layout.hist_U_offset, ws_rows * 1024 * 4),
+        ("lu_scratch", layout.lu_scratch_offset, bg * 4),
+        ("thresh", layout.thresh_offset, ws_rows * 2 * 4),
+        ("surv_ids", layout.surv_ids_offset, bg * 4),
+        ("cand_ids", layout.cand_ids_offset, bg * 4),
+        ("cand_scores", layout.cand_scores_offset, bg * 4),
+        ("counters", layout.counters_offset, ws_rows * 2 * 4),
+        ("out_group_ids", layout.out_group_ids_offset, ws_rows * BUDGET_GROUPS * 4),
+        ("staging_q", layout.staging_q_offset, caps.max_q_rows * 4 * 128 * 2),
+        ("staging_k", layout.staging_k_offset, caps.max_q_rows * 128 * 2),
+        ("pack_k", layout.pack_k_offset, layout.max_pack_groups * 128 * 2),
+        ("pack_slots", layout.pack_slots_offset, layout.max_pack_groups * 4),
+        ("safe_req", layout.safe_req_offset, caps.max_q_rows * 8),
+        ("safe_pos", layout.safe_pos_offset, caps.max_q_rows * 8),
+        ("safe_seq", layout.safe_seq_offset, (caps.max_batch + 1) * 4),
+        ("safe_raw_slots", layout.safe_raw_slots_offset, (caps.max_batch + 1) * 8),
+        ("topk_group_ids", layout.topk_group_ids_offset, caps.max_q_rows * BUDGET_GROUPS * 4),
+        ("dummy_selected", layout.dummy_selected_offset, dummy_rows * SELECTION_WIDTH * 4),
+        (
+            "partial_output",
+            layout.partial_output_offset,
+            layout.max_split_row_product * caps.q_heads * caps.head_dim * 4,
+        ),
+        (
+            "partial_lse",
+            layout.partial_lse_offset,
+            layout.max_split_row_product * caps.q_heads * 4,
+        ),
+    ]
+    intervals.sort(key=lambda item: item[1])
+    prev_end = 0
+    for name, start, nbytes in intervals:
+        assert start >= prev_end, f"scratch overlap at {name}: {start} < {prev_end}"
+        assert nbytes > 0, name
+        end = start + nbytes
+        assert end <= layout.total_nbytes, f"{name} exceeds total_nbytes"
+        prev_end = end
+
     mat = _materialize(caps, _canonical_abi(caps), IsoIndexConfig())
     assert isinstance(mat, _MaterializedPlan)
     specs = mat.scratch_specs()
     assert len(specs) == 1
     assert specs[0].nbytes == layout.total_nbytes
 
-    # Single-request prefill collapses pack_groups by 4x.
+    # Single-request prefill collapses pack_groups by 4x only when max_speculative_tokens == 0.
     prefill_caps = _make_caps(
         max_batch=1,
         max_q_rows=4096,
@@ -209,6 +256,15 @@ def test_plan_declaration_and_scratch_layout_alignment():
     prefill_layout = _scratch_layout(prefill_caps)
     assert prefill_layout.max_pack_groups == 1024
     assert prefill_layout.max_batch_groups == (256 << 20) // 16
+
+    spec_caps = _make_caps(
+        max_batch=1,
+        max_q_rows=16,
+        max_seq_len=8192,
+        max_speculative_tokens=3,
+        single_token_per_request=False,
+    )
+    assert _scratch_layout(spec_caps).max_pack_groups == 16
 
 
 def test_tables_and_identity_gauge_cpu():
@@ -388,44 +444,181 @@ def test_streaming_moments_blending_dsa_weights_and_safetensors_roundtrip(tmp_pa
                 assert meta["source"] == "unit_test"
 
 
-def test_real_qwen4_35b_a3b_calibrated_gauges_if_present():
-    expected_qsa_layers = tuple(range(3, 40, 4))
-    candidates = [
-        Path("/home/repne/tony-attention/results/qwen4_35b_a3b_isoindex_gauges.pt"),
-        Path("/home/repne/papers/isoindex/results/qwen4_35b_a3b_isoindex_gauges_multidomain.safetensors"),
-    ]
-    found = [p for p in candidates if p.is_file()]
-    if not found:
-        pytest.skip("no local calibrated Qwen4-35B-A3B gauge files present")
-    for gauge_path in found:
-        gauges = load_gauges(gauge_path, expected_layers=expected_qsa_layers, device="cpu")
-        assert tuple(gauges.keys()) == expected_qsa_layers
-        for layer in expected_qsa_layers:
-            g = gauges[layer]
-            for name, shape in GAUGE_SHAPES.items():
-                t = getattr(g, name)
-                assert t.shape == shape
-                assert t.dtype == torch.float32
-                assert t.is_contiguous()
-    moments_path = Path(
-        "/home/repne/papers/isoindex/results/qwen4_35b_a3b_isoindex_moments_multidomain.safetensors"
+def test_nvfp4_sm121_and_pool_invariance_tuning():
+    from b12x.attention.paged._controls import FP8_DIRECT_KV_WARPS
+
+    for kv_fmt in ("nvfp4_4o6k", "nvfp4_4o6kv"):
+        req = isoindex.cache_requirements(
+            main_page_size=128, kv_heads=2, lsb_bits=4, kv_format=kv_fmt
+        )
+        assert req.kv_format == kv_fmt
+        assert req.kv_dtype == torch.uint8
+        assert req.main_k_page_shape == (128, 2, 128)
+        assert req.main_k_scale_page_shape == (128, 2, 16)
+        assert req.main_scale_dtype == torch.uint8
+        caps = _make_caps(kv_dtype=None, kv_format=kv_fmt)
+        abi = _canonical_abi(caps)
+        assert "main_k_scales" in abi and "main_v_scales" in abi
+        q = _query_from_caps(caps, FrozenMapping())
+        TUNING.validate_query(q, None)
+        assert isoindex.plan(caps).query.kv_dtype == kv_fmt
+
+    sm121 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 1),
+        sm_count=48,
+        product_name="nvidia gb10",
     )
-    if moments_path.is_file():
-        loaded_m = load_moments(moments_path, expected_layers=expected_qsa_layers, device="cpu")
-        assert tuple(loaded_m.keys()) == expected_qsa_layers
-        fitted = fit_centered_bures_gauge_from_moments(loaded_m[3], device="cpu")
-        validate_gauge_numerics(fitted, max_dual_error=1e-4)
+    small_caps = _make_caps(max_batch=4, max_q_rows=4, single_token_per_request=True)
+    small_q = _query_from_caps(small_caps, FrozenMapping())
+    assert TUNING.default_config(small_q, sm121).sparse_gqa_split_cta_cap == 96
+    space = TUNING.parameters(small_q, sm121)
+    assert len(list(space.configurations())) >= 1
+
+    larger_caps = _make_caps(max_batch=8, max_q_rows=8, single_token_per_request=True)
+    larger_q = _query_from_caps(larger_caps, FrozenMapping())
+    assert TUNING.default_config(larger_q, sm121).sparse_gqa_split_cta_cap == 256
+
+    fp8_fwd_caps = _make_caps(selected_forward_fp8=True)
+    fp8_fwd_q = _query_from_caps(fp8_fwd_caps, FrozenMapping())
+    assert (
+        TUNING.default_config(fp8_fwd_q, sm121).sparse_gqa_direct_kv_warps
+        == FP8_DIRECT_KV_WARPS
+    )
+    for choice in TUNING.parameters(fp8_fwd_q, sm121).configurations():
+        assert choice["sparse_gqa_direct_kv_warps"] == FP8_DIRECT_KV_WARPS
+
+    # Pool page counts are excluded from the tuning key.
+    caps_a = _make_caps(num_main_cache_pages=2048, num_compressed_cache_pages=2048)
+    caps_b = _make_caps(num_main_cache_pages=4096, num_compressed_cache_pages=8192)
+    assert TUNING.encode_query(
+        _query_from_caps(caps_a, FrozenMapping())
+    ) == TUNING.encode_query(_query_from_caps(caps_b, FrozenMapping()))
+
+    # Non-finite rms_norm_eps is rejected by tuning query validation.
+    bad_q = IsoIndexQuery(**{**small_q.to_dict(), "rms_norm_eps": float("inf")})
+    with pytest.raises(ValueError, match="epsilon"):
+        TUNING.validate_query(bad_q, None)
+
+
+def test_is_supported_gating_and_meta_requires(monkeypatch):
+    from b12x._lib import gating
+
+    # META.requires must only contain requirements recognized by default_is_supported.
+    assert isoindex.META.requires == ("triton",)
+    monkeypatch.setattr(gating, "has_cutlass_dsl", lambda *a, **kw: True)
+    monkeypatch.setattr(gating, "has_triton", lambda: True)
+
+    monkeypatch.setattr(gating, "get_compute_capability", lambda dev=None: (12, 0))
+    assert gating.default_is_supported(None, requires=isoindex.META.requires) is True
+    assert isoindex.is_supported(None) is True
+
+    monkeypatch.setattr(gating, "get_compute_capability", lambda dev=None: (12, 1))
+    assert isoindex.is_supported("cuda:0") is True
+
+    for unsupported_cc in (None, (8, 0), (8, 9), (9, 0), (10, 0)):
+        monkeypatch.setattr(
+            gating,
+            "get_compute_capability",
+            lambda dev=None, cc=unsupported_cc: cc,
+        )
+        assert isoindex.is_supported(None) is False
+        assert isoindex.is_supported("cuda:0") is False
+
+
+def test_gauges_validation_edge_cases(tmp_path: Path):
+    g0 = build_identity_gauge("cpu")
+    # Non-tensor fields raise TypeError rather than AttributeError.
+    with pytest.raises(TypeError, match="mu_k_nope"):
+        IsoIndexGauge(
+            mu_k_nope=None,  # type: ignore[arg-type]
+            gq_rope=g0.gq_rope,
+            gk_rope=g0.gk_rope,
+            GQ_nope=g0.GQ_nope,
+            GK_nope=g0.GK_nope,
+            rad128=g0.rad128,
+        )
+    with pytest.raises(TypeError, match="mu_k_nope"):
+        IsoIndexMoments(
+            mu_k_nope="bad",  # type: ignore[arg-type]
+            cov_k_nope=torch.eye(64, dtype=torch.float64),
+            cov_q_nope=torch.eye(64, dtype=torch.float64),
+            k_pair=torch.ones(32, dtype=torch.float64),
+            q_pair=torch.ones(32, dtype=torch.float64),
+            n_k=1.0,
+            n_q=1.0,
+        )
+
+    # IsoIndexGauge.to() preserves validated tensors.
+    g_copy = g0.to("cpu")
+    validate_gauge_numerics(g_copy)
+
+    # q_weights broadcasts against Q_fit.shape[:-1] (e.g. [4] over [N, 4, 128]).
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    q = torch.randn((16, 4, 128), generator=gen)
+    k = torch.randn((32, 128), generator=gen)
+    head_w = torch.tensor([0.5, 1.0, 1.5, 2.0])
+    m_bcast = compute_gauge_moments(q, k, q_weights=head_w)
+    m_full = compute_gauge_moments(q, k, q_weights=head_w.expand(16, 4))
+    assert (m_bcast.cov_q_nope - m_full.cov_q_nope).abs().max().item() < 1e-12
+    assert (m_bcast.q_pair - m_full.q_pair).abs().max().item() < 1e-12
+
+    # Bad last dimensions and non-finite weights fail closed.
+    with pytest.raises(ValueError, match="trailing dimension must be 128"):
+        compute_gauge_moments(torch.randn(4, 64), k)
+    with pytest.raises(ValueError, match="trailing dimension must be 128"):
+        compute_gauge_moments(q, torch.randn(4, 64))
+    with pytest.raises(ValueError, match="finite"):
+        compute_gauge_moments(q, k, q_weights=torch.tensor([1.0, float("nan"), 1.0, 1.0]))
+
+    # Single-element merge_gauge_moments rejects non-finite / non-positive weights.
+    for bad_w in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            merge_gauge_moments([m_bcast], weights=[bad_w])
+
+    # Unknown domain keys in blend_domain_moments fail closed.
+    with pytest.raises(ValueError, match="unknown domains"):
+        blend_domain_moments({"prose": m_bcast}, nope_weights={"typo": 1.0})
+    with pytest.raises(ValueError, match="unknown domains"):
+        blend_domain_moments(
+            {"prose": m_bcast},
+            nope_weights={"prose": 1.0},
+            rope_weights={"typo": 1.0},
+        )
+
+    # Invalid reg_frac fails closed.
+    for bad_reg in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="reg_frac"):
+            fit_centered_bures_gauge_from_moments(m_bcast, reg_frac=bad_reg, device="cpu")
+
+    # .pt files containing top-level metadata alongside gauges/moments load cleanly.
+    pt_g = tmp_path / "wrapped_gauges.pt"
+    torch.save({"metadata": {"source": "test"}, "gauges": {3: g0.as_dict()}}, pt_g)
+    loaded_g = load_gauges(pt_g, expected_layers=(3,), device="cpu")
+    assert torch.equal(loaded_g[3].GQ_nope, g0.GQ_nope)
+
+    pt_m = tmp_path / "wrapped_moments.pt"
+    raw_m = {
+        "n_k": m_bcast.n_k,
+        "n_q": m_bcast.n_q,
+        **{fld: getattr(m_bcast, fld) for fld in MOMENT_TENSOR_FIELDS},
+    }
+    torch.save({"metadata": {"source": "test"}, "moments": {3: raw_m}}, pt_m)
+    loaded_m = load_moments(pt_m, expected_layers=(3,), device="cpu")
+    assert torch.equal(loaded_m[3].mu_k_nope, m_bcast.mu_k_nope)
 
 
 def test_zero_copy_facades_on_cpu():
     pytest.importorskip("cutlass")
     from b12x.attention.isoindex._contract import _make_pool_facade, _make_ws_facade
+    from b12x.attention.isoindex._cutedsl import IsoIndexPoolView, IsoIndexWorkspaceView
 
     num_pages = 4
     msb = torch.zeros((num_pages, PAGE_SIZE_GROUPS, 32), dtype=torch.uint8)
     lsb = torch.zeros((num_pages, PAGE_SIZE_GROUPS, 64), dtype=torch.uint8)
     scale = torch.ones((num_pages, PAGE_SIZE_GROUPS), dtype=torch.float16)
     pool = _make_pool_facade(msb, lsb, scale, 4)
+    assert isinstance(pool, IsoIndexPoolView)
     assert pool.msb_u8.data_ptr() == msb.data_ptr()
     assert pool.msb_u32.data_ptr() == msb.data_ptr()
     assert pool.lsb_u8.data_ptr() == lsb.data_ptr()
@@ -454,9 +647,8 @@ def test_zero_copy_facades_on_cpu():
         out_group_ids=None,
         tables_lut=tables.lut,
         tables_sub_thresh=tables.sub_thresh,
-        tables_dummy_f32=tables.dummy_f32,
-        tables_dummy_i64=tables.dummy_i64,
     )
+    assert isinstance(ws, IsoIndexWorkspaceView)
     # Zero-copy invariants: selected_positions points directly to caller buffer,
     # and every workspace view falls strictly inside scratch.
     assert ws.selected_positions.data_ptr() == selected.data_ptr()
@@ -520,8 +712,6 @@ def test_custom_op_fake_registrations_cpu():
         g_rad = torch.empty((128,), dtype=torch.float32)
         lut = torch.empty((64,), dtype=torch.float32)
         sub = torch.empty((4, 15), dtype=torch.float32)
-        df = torch.empty((128,), dtype=torch.float32)
-        di = torch.empty((1,), dtype=torch.int64)
         out = torch.empty((2, 16, 256), dtype=torch.bfloat16)
         sel = torch.empty((2, SELECTION_WIDTH), dtype=torch.int32)
 
@@ -530,14 +720,14 @@ def test_custom_op_fake_registrations_cpu():
                 0, q, iq, ik, req, pos, rpos, seql, qsl, acc, pref, scr,
                 mk, mv, sc, sc, bt, msb, lsb, s2, bt, ring, rlog, rrope, ranc, rslot,
                 nw, nw, rc, rs, g_mu, g_mu, g_mu, g_gq, g_gq, g_rad,
-                lut, sub, df, di, out, sel, False, False, None, None, None, None, None, None,
+                lut, sub, out, sel, False, False, None, None, None, None, None, None,
             )
             is None
         )
         assert (
             torch.ops.b12x.isoindex_select_groups(
                 0, iq, req, pos, rpos, seql, scr, msb, lsb, s2, bt, nw, rc, rs,
-                g_mu, g_mu, g_mu, g_gq, g_gq, g_rad, lut, sub, df, di, None, None, None,
+                g_mu, g_mu, g_mu, g_gq, g_gq, g_rad, lut, sub, None, None, None,
             )
             is None
         )
@@ -547,3 +737,118 @@ def test_custom_op_fake_registrations_cpu():
             )
             is None
         )
+
+
+def _offline_isoindex_plan_worker(
+    single_token_per_request: bool,
+    position_axes: int,
+    connection,
+) -> None:
+    try:
+        from b12x._lib import compile_pool
+        from b12x._lib.compile_pool import CompileJob, describe_compilation
+
+        activity = multiprocessing.get_context("spawn").Array("q", (0, 0))
+        compile_pool._initialize_worker(
+            0,
+            (12, 0),
+            "48d28d14-08f3-f3d1-cb99-20c3fa5eca41",
+            "NVIDIA GeForce RTX 5090",
+            170,
+            232448,
+            232448,
+            activity,
+        )
+        identity = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+        keys = {}
+        for pages in (32, 64, 129):
+            caps = _make_caps(
+                max_batch=4 if single_token_per_request else 2,
+                max_raw_state_slots=4,
+                max_q_rows=4 if single_token_per_request else 16,
+                max_seq_len=4096,
+                num_main_cache_pages=pages,
+                num_compressed_cache_pages=pages,
+                single_token_per_request=single_token_per_request,
+                position_axes=position_axes,
+                mrope_sections=(11, 11, 10) if position_axes == 3 else None,
+                mrope_interleaved=(position_axes == 3),
+            )
+            query = _query_from_caps(caps, FrozenMapping())
+            config = TUNING.default_config(query, identity)
+            job = CompileJob.create(
+                "b12x.attention.isoindex._contract:compile_isoindex",
+                query.program_payload(),
+                TUNING.encode_config(config),
+                0,
+            )
+            planned = describe_compilation(job)
+            keys[pages] = sorted(
+                (program.dialect, program.key, program.name)
+                for program in planned.programs
+            )
+        connection.send(("ok", keys))
+    except Exception as error:
+        connection.send(("error", f"{type(error).__name__}: {error}"))
+    finally:
+        connection.close()
+
+
+def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path: Path):
+    pytest.importorskip("cutlass")
+    pytest.importorskip("triton")
+    context = multiprocessing.get_context("spawn")
+    for single_token, axes in ((True, 1), (False, 3)):
+        parent, child = context.Pipe(duplex=False)
+        repo_root = str(Path(__file__).resolve().parents[4])
+        compat_root = str(Path(repo_root) / "flashinfer" / "experimental" / "b12x" / "_compat")
+        existing_pp = os.environ.get("PYTHONPATH", "")
+        worker_pp = os.pathsep.join(
+            p for p in (repo_root, compat_root, existing_pp) if p
+        )
+        env_updates = {
+            "CUDA_VISIBLE_DEVICES": "",
+            "PYTHONPATH": worker_pp,
+            "B12X_COMPILE_CACHE_DIR": str(tmp_path / f"compile_{int(single_token)}_{axes}"),
+            "TRITON_CACHE_DIR": str(tmp_path / f"triton_{int(single_token)}_{axes}"),
+        }
+        prev = {k: os.environ.get(k) for k in env_updates}
+        os.environ.update(env_updates)
+        try:
+            proc = context.Process(
+                target=_offline_isoindex_plan_worker,
+                args=(single_token, axes, child),
+            )
+            proc.start()
+        finally:
+            for k, v in prev.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        child.close()
+        try:
+            status, result = parent.recv()
+        finally:
+            proc.join(timeout=300)
+        if status != "ok":
+            raise AssertionError(f"offline IsoIndex compile planning failed: {result}")
+        ref = next(iter(result.values()))
+        for programs in result.values():
+            assert programs == ref
+        names = {name for _, _, name in ref}
+        expected_cute = {
+            "attention.isoindex.pack",
+            "attention.isoindex.prep",
+            "attention.isoindex.pass1",
+            "attention.isoindex.pass1_quad",
+            "attention.isoindex.hist_thresh",
+            "attention.isoindex.filter",
+            "attention.isoindex.refine",
+            "attention.isoindex.topk_expand",
+        }
+        assert expected_cute <= names
+        if single_token and axes == 1:
+            assert "attention.isoindex.commit_prep" in names
+        else:
+            assert "attention.isoindex.commit_prep" not in names
