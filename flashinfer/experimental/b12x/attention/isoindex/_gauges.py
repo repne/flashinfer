@@ -22,14 +22,6 @@ D_IDX_ROT = 64
 D_IDX_NOPE = 64
 GAUGE_FORMAT_VERSION = "isoindex_gauge_v1"
 MOMENTS_FORMAT_VERSION = "isoindex_moments_v1"
-GAUGE_FIELDS: tuple[str, ...] = (
-    "mu_k_nope",
-    "gq_rope",
-    "gk_rope",
-    "GQ_nope",
-    "GK_nope",
-    "rad128",
-)
 GAUGE_SHAPES: dict[str, tuple[int, ...]] = {
     "mu_k_nope": (64,),
     "gq_rope": (64,),
@@ -38,13 +30,7 @@ GAUGE_SHAPES: dict[str, tuple[int, ...]] = {
     "GK_nope": (64, 64),
     "rad128": (128,),
 }
-MOMENT_TENSOR_FIELDS: tuple[str, ...] = (
-    "mu_k_nope",
-    "cov_k_nope",
-    "k_pair",
-    "cov_q_nope",
-    "q_pair",
-)
+GAUGE_FIELDS: tuple[str, ...] = tuple(GAUGE_SHAPES)
 MOMENT_SHAPES: dict[str, tuple[int, ...]] = {
     "mu_k_nope": (64,),
     "cov_k_nope": (64, 64),
@@ -52,6 +38,7 @@ MOMENT_SHAPES: dict[str, tuple[int, ...]] = {
     "cov_q_nope": (64, 64),
     "q_pair": (32,),
 }
+MOMENT_TENSOR_FIELDS: tuple[str, ...] = tuple(MOMENT_SHAPES)
 
 
 def compute_nested_tables(
@@ -160,11 +147,10 @@ class IsoIndexGauge:
                 raise ValueError(
                     "IsoIndexGauge.GQ_nope and GK_nope must be 16-byte aligned"
                 )
-        capturing = (
-            dev0.type == "cuda"
-            and torch.cuda.is_available()
-            and torch.cuda.is_current_stream_capturing()
-        )
+        capturing = False
+        if dev0.type == "cuda" and torch.cuda.is_available():
+            with torch.cuda.device(dev0):
+                capturing = torch.cuda.is_current_stream_capturing()
         if not capturing and dev0.type != "meta":
             if not torch.equal(
                 self.GQ_nope.view(torch.int32),
@@ -483,26 +469,10 @@ def blend_nope_moments(
             f"Blend weights must lie in [0, 1], got w_nope={w_nope}, w_rope={w_rope}"
         )
     dev = base_moments.mu_k_nope.device
-    base = base_moments.to(dev)
-    target = target_moments.to(dev)
-
-    nope_m = merge_gauge_moments([base, target], weights=[1.0 - w_nope, w_nope])
-    if w_rope == 0.0:
-        k_pair, q_pair = base.k_pair, base.q_pair
-    elif w_rope == 1.0:
-        k_pair, q_pair = target.k_pair, target.q_pair
-    else:
-        rope_m = merge_gauge_moments([base, target], weights=[1.0 - w_rope, w_rope])
-        k_pair, q_pair = rope_m.k_pair, rope_m.q_pair
-
-    return IsoIndexMoments(
-        n_k=base.n_k + target.n_k,
-        mu_k_nope=nope_m.mu_k_nope,
-        cov_k_nope=nope_m.cov_k_nope,
-        k_pair=k_pair.contiguous(),
-        n_q=base.n_q + target.n_q,
-        cov_q_nope=nope_m.cov_q_nope,
-        q_pair=q_pair.contiguous(),
+    return blend_domain_moments(
+        {"base": base_moments.to(dev), "target": target_moments.to(dev)},
+        nope_weights={"base": 1.0 - w_nope, "target": w_nope},
+        rope_weights={"base": 1.0 - w_rope, "target": w_rope},
     )
 
 
@@ -884,29 +854,34 @@ def save_gauges(
         )
         cpu_gauges[li] = cpu_g
 
+    meta = {
+        "format": GAUGE_FORMAT_VERSION,
+        "layers": ",".join(str(li) for li in ordered_layers),
+        **({str(k): str(v) for k, v in metadata.items()} if metadata else {}),
+    }
     if resolved.suffix.lower() == ".safetensors":
         flat = {
             f"layer_{li}.{fld}": getattr(cpu_gauges[li], fld).detach().contiguous()
             for li in ordered_layers
             for fld in GAUGE_FIELDS
         }
-        meta = {
-            "format": GAUGE_FORMAT_VERSION,
-            "layers": ",".join(str(li) for li in ordered_layers),
-            **({str(k): str(v) for k, v in metadata.items()} if metadata else {}),
-        }
         return _atomic_write_tensors(
             resolved, safetensors_flat=flat, safetensors_meta=meta, pt_payload=None
         )
-    payload = {
+    layer_payload = {
         li: {
             fld: getattr(cpu_gauges[li], fld).detach().contiguous()
             for fld in GAUGE_FIELDS
         }
         for li in ordered_layers
     }
+    pt_payload: object = (
+        {"metadata": meta, "gauges": layer_payload}
+        if metadata is not None
+        else layer_payload
+    )
     return _atomic_write_tensors(
-        resolved, safetensors_flat=None, safetensors_meta=None, pt_payload=payload
+        resolved, safetensors_flat=None, safetensors_meta=None, pt_payload=pt_payload
     )
 
 
@@ -935,6 +910,11 @@ def save_moments(
                 raise ValueError(f"IsoIndexMoments layer {li}.{fld} contains NaN or Inf")
         cpu_moments[li] = cpu_m
 
+    meta = {
+        "format": MOMENTS_FORMAT_VERSION,
+        "layers": ",".join(str(li) for li in ordered_layers),
+        **({str(k): str(v) for k, v in metadata.items()} if metadata else {}),
+    }
     if resolved.suffix.lower() == ".safetensors":
         flat: dict[str, torch.Tensor] = {}
         for li in ordered_layers:
@@ -946,15 +926,10 @@ def save_moments(
             flat[f"layer_{li}.counts"] = torch.tensor(
                 [float(m.n_k), float(m.n_q)], dtype=torch.float64
             )
-        meta = {
-            "format": MOMENTS_FORMAT_VERSION,
-            "layers": ",".join(str(li) for li in ordered_layers),
-            **({str(k): str(v) for k, v in metadata.items()} if metadata else {}),
-        }
         return _atomic_write_tensors(
             resolved, safetensors_flat=flat, safetensors_meta=meta, pt_payload=None
         )
-    payload = {
+    layer_payload = {
         li: {
             "n_k": float(cpu_moments[li].n_k),
             "n_q": float(cpu_moments[li].n_q),
@@ -968,8 +943,13 @@ def save_moments(
         }
         for li in ordered_layers
     }
+    pt_payload: object = (
+        {"metadata": meta, "moments": layer_payload}
+        if metadata is not None
+        else layer_payload
+    )
     return _atomic_write_tensors(
-        resolved, safetensors_flat=None, safetensors_meta=None, pt_payload=payload
+        resolved, safetensors_flat=None, safetensors_meta=None, pt_payload=pt_payload
     )
 
 

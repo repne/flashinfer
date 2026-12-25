@@ -83,6 +83,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="attention.isoindex",
+        contract_ref="b12x.attention.isoindex._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="attention.sparse_mla",
         contract_ref="b12x.attention.sparse_mla._tuning:TUNING",
         variant="default",

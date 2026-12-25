@@ -219,7 +219,13 @@ def _extract_completed_groups_kernel(
 
     if emit:
         request_start = tl.load(query_start_loc + request).to(tl.int64)
-        current_first = tl.load(query_positions + request_start).to(tl.int64)
+        request_start_valid = (request_start >= 0) & (request_start < rows)
+        current_first = tl.load(
+            query_positions + request_start,
+            mask=request_start_valid,
+            other=-1,
+        ).to(tl.int64)
+        has_current_base = request_start_valid & (current_first >= 0)
         group_first = position - 3
 
         dims = tl.arange(0, 128)
@@ -230,8 +236,13 @@ def _extract_completed_groups_kernel(
         partner_total = tl.zeros((128,), tl.float32)
         for offset in tl.static_range(0, 4):
             source_position = group_first + offset
-            from_current = source_position >= current_first
             current_row = request_start + source_position - current_first
+            from_current = (
+                has_current_base
+                & (source_position >= current_first)
+                & (current_row >= 0)
+                & (current_row < rows)
+            )
             current = tl.load(
                 raw_index_key + current_row * raw_key_row_stride + dims,
                 mask=from_current,
@@ -293,8 +304,13 @@ def _extract_completed_groups_kernel(
                 0,
                 tl.where(pair < MROPE_SECTION_0 + MROPE_SECTION_1, 1, 2),
             )
-        first_from_current = group_first >= current_first
         first_current_row = request_start + group_first - current_first
+        first_from_current = (
+            has_current_base
+            & (group_first >= current_first)
+            & (first_current_row >= 0)
+            & (first_current_row < rows)
+        )
         first_ring_slot = group_first % RING_CAPACITY
         rope_base = (
             state_slot * raw_rope_slot_stride + first_ring_slot * raw_rope_ring_stride
@@ -381,13 +397,21 @@ def launch_stage_strided_qk(
     index_query: torch.Tensor,
     raw_index_key: torch.Tensor | None,
     out_index_query: torch.Tensor,
-    out_raw_index_key: torch.Tensor,
+    out_raw_index_key: torch.Tensor | None,
     support: Mapping[str, object] | None = None,
 ) -> None:
     rows = int(index_query.shape[0])
     stage_key = raw_index_key is not None
-    key_arg = raw_index_key if stage_key else out_raw_index_key
-    key_stride = int(raw_index_key.stride(0)) if stage_key else 128
+    if stage_key:
+        if out_raw_index_key is None:
+            raise ValueError("out_raw_index_key is required when staging raw_index_key")
+        key_arg = raw_index_key
+        out_key_arg = out_raw_index_key
+        key_stride = int(raw_index_key.stride(0))
+    else:
+        key_arg = out_index_query
+        out_key_arg = out_index_query
+        key_stride = 128
     _launch_support(
         support,
         f"stage_qk_{int(stage_key)}",
@@ -396,7 +420,7 @@ def launch_stage_strided_qk(
         index_query,
         key_arg,
         out_index_query,
-        out_raw_index_key,
+        out_key_arg,
         int(index_query.stride(0)),
         key_stride,
         STAGE_KEY=stage_key,

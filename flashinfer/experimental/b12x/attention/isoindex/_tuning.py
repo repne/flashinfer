@@ -259,6 +259,20 @@ def _validate_query(
         <= 0
     ):
         raise ValueError("IsoIndex profile geometry must be positive")
+    if query.max_seq_len < query.compress_ratio:
+        raise ValueError(
+            f"IsoIndex max_seq_len must be at least {query.compress_ratio}"
+        )
+    if query.max_raw_state_slots < query.max_batch:
+        raise ValueError("IsoIndex max_raw_state_slots must cover max_batch")
+    min_main_pages = math.ceil(query.max_seq_len / query.main_page_size)
+    if query.num_main_cache_pages < min_main_pages:
+        raise ValueError("IsoIndex main KV pool cannot cover max_seq_len")
+    min_compressed_pages = math.ceil(
+        math.ceil(query.max_seq_len / query.compress_ratio) / query.compressed_page_size
+    )
+    if query.num_compressed_cache_pages < min_compressed_pages:
+        raise ValueError("IsoIndex compressed KV pool cannot cover max_seq_len")
     if query.max_q_rows < query.max_batch:
         raise ValueError("IsoIndex max_q_rows must cover max_batch")
     if query.single_token_per_request and query.max_q_rows > query.max_batch:
@@ -269,13 +283,25 @@ def _validate_query(
         raise ValueError("IsoIndex speculative-token capacity must be nonnegative")
     if query.position_axes not in (1, 3):
         raise ValueError("IsoIndex position_axes must be 1 or 3")
-    if query.position_axes == 1 and query.mrope_interleaved:
-        raise ValueError("scalar-position IsoIndex cannot use interleaved M-RoPE")
-    if query.mrope_sections is not None and (
-        len(query.mrope_sections) != 3
-        or any(type(section) is not int or section <= 0 for section in query.mrope_sections)
-    ):
-        raise ValueError("IsoIndex M-RoPE sections must contain three positive integers")
+    if query.position_axes == 1:
+        if query.mrope_interleaved:
+            raise ValueError("scalar-position IsoIndex cannot use interleaved M-RoPE")
+        if query.mrope_sections is not None:
+            raise ValueError("scalar-position IsoIndex cannot declare M-RoPE sections")
+    else:
+        if (
+            query.mrope_sections is None
+            or len(query.mrope_sections) != 3
+            or any(
+                type(section) is not int or section <= 0
+                for section in query.mrope_sections
+            )
+            or sum(query.mrope_sections) != query.index_rotary_dim // 2
+        ):
+            raise ValueError(
+                "3-axis IsoIndex requires three positive M-RoPE sections summing to "
+                f"{query.index_rotary_dim // 2}"
+            )
 
     operands = query.abi.get("operands")
     expected_ranks = {
@@ -412,8 +438,8 @@ def _parameters(query: IsoIndexQuery, device: DeviceIdentity | None) -> Paramete
 
 TUNING = TuningContract(
     component_id="attention.isoindex",
-    query_schema_version=1,
-    config_schema_version=1,
+    query_schema_version=22,
+    config_schema_version=22,
     query_fields=_KEY_FIELDS,
     config_fields=frozenset(IsoIndexConfig.__dataclass_fields__),
     encode_query=_encode_query,

@@ -165,6 +165,8 @@ def test_plan_declaration_and_scratch_layout_alignment():
     layout = _scratch_layout(caps)
     assert layout.max_batch_groups == 16 * (262144 // 4)
     assert layout.total_nbytes % 256 == 0
+    assert layout.staging_q_offset is None
+    assert layout.staging_k_offset is None
     for field_name in (
         "q_tilde_offset",
         "q_fp8_offset",
@@ -177,9 +179,6 @@ def test_plan_declaration_and_scratch_layout_alignment():
         "cand_ids_offset",
         "cand_scores_offset",
         "counters_offset",
-        "out_group_ids_offset",
-        "staging_q_offset",
-        "staging_k_offset",
         "pack_k_offset",
         "pack_slots_offset",
         "safe_req_offset",
@@ -187,16 +186,23 @@ def test_plan_declaration_and_scratch_layout_alignment():
         "safe_seq_offset",
         "safe_raw_slots_offset",
         "topk_group_ids_offset",
-        "dummy_selected_offset",
         "partial_output_offset",
         "partial_lse_offset",
     ):
         assert getattr(layout, field_name) % 256 == 0, field_name
 
+    # Strided ABI allocates staging_q and (for hero decode) staging_k, properly aligned.
+    strided_abi = dict(_canonical_abi(caps))
+    strided_abi["index_query"] = FrozenMapping({"dtype": "bfloat16", "strides": (576, 128, 1)})
+    strided_layout = _scratch_layout(
+        caps, abi=isoindex.invocation_from_descriptors(caps, operands=strided_abi)
+    )
+    assert strided_layout.staging_q_offset is not None and strided_layout.staging_q_offset % 256 == 0
+    assert strided_layout.staging_k_offset is not None and strided_layout.staging_k_offset % 256 == 0
+
     # Verify pairwise non-overlapping scratch regions inside total_nbytes.
     ws_rows = layout.workspace_q_rows
     bg = layout.max_batch_groups
-    dummy_rows = min(ws_rows, max(1, bg // caps.max_groups))
     intervals = [
         ("q_tilde", layout.q_tilde_offset, ws_rows * 4 * 128 * 4),
         ("q_fp8", layout.q_fp8_offset, ws_rows * 4 * 128 * 1),
@@ -209,9 +215,6 @@ def test_plan_declaration_and_scratch_layout_alignment():
         ("cand_ids", layout.cand_ids_offset, bg * 4),
         ("cand_scores", layout.cand_scores_offset, bg * 4),
         ("counters", layout.counters_offset, ws_rows * 2 * 4),
-        ("out_group_ids", layout.out_group_ids_offset, ws_rows * BUDGET_GROUPS * 4),
-        ("staging_q", layout.staging_q_offset, caps.max_q_rows * 4 * 128 * 2),
-        ("staging_k", layout.staging_k_offset, caps.max_q_rows * 128 * 2),
         ("pack_k", layout.pack_k_offset, layout.max_pack_groups * 128 * 2),
         ("pack_slots", layout.pack_slots_offset, layout.max_pack_groups * 4),
         ("safe_req", layout.safe_req_offset, caps.max_q_rows * 8),
@@ -219,7 +222,6 @@ def test_plan_declaration_and_scratch_layout_alignment():
         ("safe_seq", layout.safe_seq_offset, (caps.max_batch + 1) * 4),
         ("safe_raw_slots", layout.safe_raw_slots_offset, (caps.max_batch + 1) * 8),
         ("topk_group_ids", layout.topk_group_ids_offset, caps.max_q_rows * BUDGET_GROUPS * 4),
-        ("dummy_selected", layout.dummy_selected_offset, dummy_rows * SELECTION_WIDTH * 4),
         (
             "partial_output",
             layout.partial_output_offset,
@@ -739,9 +741,69 @@ def test_custom_op_fake_registrations_cpu():
         )
 
 
+def test_catalog_registration_and_query_validation_parity():
+    from dataclasses import replace
+
+    from b12x.preparation.catalog import TUNING_COMPONENTS
+
+    regs = [r for r in TUNING_COMPONENTS if r.op_qualname == "attention.isoindex"]
+    assert len(regs) == 1
+    assert regs[0].load() is TUNING
+
+    caps = _make_caps(
+        max_batch=4,
+        max_raw_state_slots=4,
+        max_q_rows=8,
+        max_seq_len=2048,
+        num_main_cache_pages=32,
+        num_compressed_cache_pages=32,
+        single_token_per_request=False,
+    )
+    base_query = _query_from_caps(caps, FrozenMapping())
+    TUNING.validate_query(base_query, None)
+
+    for bad_kwargs in (
+        {"max_seq_len": 3},
+        {"max_raw_state_slots": 2},
+        {"num_main_cache_pages": 1},
+        {"num_compressed_cache_pages": 1},
+        {"position_axes": 1, "mrope_sections": (11, 11, 10)},
+        {"position_axes": 3, "mrope_sections": None},
+        {"position_axes": 3, "mrope_sections": (10, 10, 10)},
+    ):
+        with pytest.raises(ValueError):
+            TUNING.validate_query(replace(base_query, **bad_kwargs), None)
+
+
+def test_pt_save_preserves_metadata_for_gauges_and_moments(tmp_path: Path):
+    g = build_identity_gauge("cpu")
+    g_path = tmp_path / "gauges_meta.pt"
+    save_gauges({0: g}, g_path, metadata={"model": "qwen4", "tag": "test"})
+    raw_g = torch.load(g_path, map_location="cpu", weights_only=True)
+    assert raw_g["metadata"]["model"] == "qwen4"
+    assert raw_g["metadata"]["tag"] == "test"
+    loaded_g = load_gauges(g_path, expected_layers=[0])
+    assert torch.equal(loaded_g[0].GQ_nope, g.GQ_nope)
+
+    q = torch.randn(32, 128)
+    k = torch.randn(32, 128)
+    m = compute_gauge_moments(q, k)
+    m_path = tmp_path / "moments_meta.pt"
+    save_moments({0: m}, m_path, metadata={"domain": "code"})
+    raw_m = torch.load(m_path, map_location="cpu", weights_only=True)
+    assert raw_m["metadata"]["domain"] == "code"
+    loaded_m = load_moments(m_path, expected_layers=[0])
+    torch.testing.assert_close(loaded_m[0].mu_k_nope, m.mu_k_nope)
+
+
 def _offline_isoindex_plan_worker(
     single_token_per_request: bool,
     position_axes: int,
+    max_q_rows: int,
+    cc: tuple[int, int],
+    sm_count: int,
+    smem_bytes: int,
+    product_name: str,
     connection,
 ) -> None:
     try:
@@ -751,21 +813,21 @@ def _offline_isoindex_plan_worker(
         activity = multiprocessing.get_context("spawn").Array("q", (0, 0))
         compile_pool._initialize_worker(
             0,
-            (12, 0),
-            "48d28d14-08f3-f3d1-cb99-20c3fa5eca41",
-            "NVIDIA GeForce RTX 5090",
-            170,
-            232448,
-            232448,
+            cc,
+            f"offline-{cc[0]}{cc[1]}-uuid",
+            product_name,
+            sm_count,
+            smem_bytes,
+            smem_bytes,
             activity,
         )
-        identity = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+        identity = DeviceIdentity("nvidia", cc, sm_count, product_name)
         keys = {}
         for pages in (32, 64, 129):
             caps = _make_caps(
                 max_batch=4 if single_token_per_request else 2,
                 max_raw_state_slots=4,
-                max_q_rows=4 if single_token_per_request else 16,
+                max_q_rows=max_q_rows,
                 max_seq_len=4096,
                 num_main_cache_pages=pages,
                 num_compressed_cache_pages=pages,
@@ -798,7 +860,23 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
     pytest.importorskip("cutlass")
     pytest.importorskip("triton")
     context = multiprocessing.get_context("spawn")
-    for single_token, axes in ((True, 1), (False, 3)):
+    # Cover SM120 decode-only (no pass1_quad), SM120 prefill 3-axis (with pass1_quad),
+    # and SM121 GB10 (101376 B SMEM) offline planning.
+    cases = (
+        (True, 1, 4, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
+        (False, 3, 72, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
+        (True, 1, 4, (12, 1), 48, 101376, "NVIDIA GB10", False),
+    )
+    for case_idx, (
+        single_token,
+        axes,
+        max_q_rows,
+        cc,
+        sm_count,
+        smem_bytes,
+        product_name,
+        expect_prefill,
+    ) in enumerate(cases):
         parent, child = context.Pipe(duplex=False)
         repo_root = str(Path(__file__).resolve().parents[4])
         compat_root = str(Path(repo_root) / "flashinfer" / "experimental" / "b12x" / "_compat")
@@ -809,15 +887,24 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
         env_updates = {
             "CUDA_VISIBLE_DEVICES": "",
             "PYTHONPATH": worker_pp,
-            "B12X_COMPILE_CACHE_DIR": str(tmp_path / f"compile_{int(single_token)}_{axes}"),
-            "TRITON_CACHE_DIR": str(tmp_path / f"triton_{int(single_token)}_{axes}"),
+            "B12X_COMPILE_CACHE_DIR": str(tmp_path / f"compile_{case_idx}"),
+            "TRITON_CACHE_DIR": str(tmp_path / f"triton_{case_idx}"),
         }
         prev = {k: os.environ.get(k) for k in env_updates}
         os.environ.update(env_updates)
         try:
             proc = context.Process(
                 target=_offline_isoindex_plan_worker,
-                args=(single_token, axes, child),
+                args=(
+                    single_token,
+                    axes,
+                    max_q_rows,
+                    cc,
+                    sm_count,
+                    smem_bytes,
+                    product_name,
+                    child,
+                ),
             )
             proc.start()
         finally:
@@ -841,13 +928,16 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
             "attention.isoindex.pack",
             "attention.isoindex.prep",
             "attention.isoindex.pass1",
-            "attention.isoindex.pass1_quad",
             "attention.isoindex.hist_thresh",
             "attention.isoindex.filter",
             "attention.isoindex.refine",
             "attention.isoindex.topk_expand",
         }
         assert expected_cute <= names
+        if expect_prefill:
+            assert "attention.isoindex.pass1_quad" in names
+        else:
+            assert "attention.isoindex.pass1_quad" not in names
         if single_token and axes == 1:
             assert "attention.isoindex.commit_prep" in names
         else:

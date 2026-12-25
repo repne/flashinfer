@@ -124,7 +124,64 @@ def test_qsa_key_ignores_the_cache_page_counts():
     )
 
 
+def test_isoindex_key_ignores_the_cache_page_counts():
+    from b12x.attention.isoindex._contract import _canonical_abi
+    from b12x.attention.isoindex._tuning import TUNING, IsoIndexQuery
+    from b12x.attention import isoindex
+
+    caps = isoindex.Caps(
+        device="cuda:0",
+        max_batch=2,
+        max_raw_state_slots=2,
+        max_q_rows=16,
+        max_seq_len=2048,
+        num_main_cache_pages=16,
+        num_compressed_cache_pages=16,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+    )
+    query = IsoIndexQuery(
+        q_dtype="bfloat16",
+        kv_dtype="bfloat16",
+        q_heads=16,
+        kv_heads=2,
+        head_dim=256,
+        index_heads=4,
+        index_kv_heads=1,
+        index_head_dim=128,
+        index_rotary_dim=64,
+        main_page_size=128,
+        max_batch=2,
+        max_q_rows=16,
+        max_seq_len=2048,
+        max_speculative_tokens=0,
+        compress_ratio=4,
+        budget=2048,
+        position_axes=1,
+        mrope_interleaved=False,
+        max_raw_state_slots=2,
+        num_main_cache_pages=16,
+        num_compressed_cache_pages=16,
+        compressed_page_size=32,
+        mrope_sections=None,
+        rms_norm_eps=1e-6,
+        lsb_bits=4,
+        z_param=1.0,
+        single_token_per_request=False,
+        abi={"operands": _canonical_abi(caps)},
+    )
+    larger = replace(
+        query, num_main_cache_pages=4096, num_compressed_cache_pages=4096
+    )
+    assert _encoded(TUNING, query) == _encoded(TUNING, larger)
+    assert not {"num_main_cache_pages", "num_compressed_cache_pages"} & set(
+        _encoded(TUNING, query)
+    )
+
+
 def test_pool_dependent_contracts_exclude_pool_size_fields():
+    from b12x.attention.isoindex._tuning import TUNING as ISOINDEX
     from b12x.attention.qsa._tuning import TUNING as QSA
     from b12x.sequence.gdn_decode._tuning import TUNING as GDN_DECODE
     from b12x.sequence.gdn_prefill._tuning import TUNING as GDN_PREFILL
@@ -138,3 +195,8 @@ def test_pool_dependent_contracts_exclude_pool_size_fields():
     assert "max_state_slots" not in PLE.query_fields and PLE.query_schema_version >= 22
     assert not {"num_main_cache_pages", "num_compressed_cache_pages"} & QSA.query_fields
     assert QSA.query_schema_version >= 22
+    assert not {
+        "num_main_cache_pages",
+        "num_compressed_cache_pages",
+    } & ISOINDEX.query_fields
+    assert ISOINDEX.query_schema_version >= 22
