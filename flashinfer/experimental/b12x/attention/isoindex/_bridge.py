@@ -30,11 +30,20 @@ def _launch_support(
 ):
     if compile_only_launches_enabled():
         compiled = _jit_launch(kernel, grid, *args, **kwargs)
-        if support is not None and isinstance(support, dict):
+        if support is not None:
+            if not isinstance(support, dict):
+                raise TypeError(
+                    "IsoIndex support compilation requires a mutable program map"
+                )
             support[key] = compiled
         return compiled
-    if support is not None and key in support:
-        compiled = support[key]
+    if support is not None:
+        try:
+            compiled = support[key]
+        except KeyError:
+            raise RuntimeError(
+                f"prepared IsoIndex support programs are missing {key!r}"
+            ) from None
         grid3 = (
             int(grid[0]),
             int(grid[1]) if len(grid) > 1 else 1,
@@ -83,7 +92,7 @@ def _sanitize_isoindex_metadata_kernel(
     )
     if HAS_RAW_SLOTS:
         raw_slot = tl.load(
-            raw_state_slot_ids + idx * raw_state_slot_stride,
+            raw_state_slot_ids + idx.to(tl.int64) * raw_state_slot_stride,
             mask=live_batch,
             other=-1,
         ).to(tl.int64)

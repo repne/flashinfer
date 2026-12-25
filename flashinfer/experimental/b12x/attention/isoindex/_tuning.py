@@ -263,13 +263,24 @@ def _validate_query(
         raise ValueError(
             f"IsoIndex max_seq_len must be at least {query.compress_ratio}"
         )
+    if query.max_seq_len > (1 << 31) - 1:
+        raise ValueError("IsoIndex max_seq_len must fit in positive int32 positions")
+    max_page_count = 1 << 31
+    if query.num_main_cache_pages > max_page_count:
+        raise ValueError(
+            "IsoIndex num_main_cache_pages must fit in nonnegative int32 IDs"
+        )
+    if query.num_compressed_cache_pages > max_page_count:
+        raise ValueError(
+            "IsoIndex num_compressed_cache_pages must fit in nonnegative int32 IDs"
+        )
     if query.max_raw_state_slots < query.max_batch:
         raise ValueError("IsoIndex max_raw_state_slots must cover max_batch")
     min_main_pages = math.ceil(query.max_seq_len / query.main_page_size)
     if query.num_main_cache_pages < min_main_pages:
         raise ValueError("IsoIndex main KV pool cannot cover max_seq_len")
     min_compressed_pages = math.ceil(
-        math.ceil(query.max_seq_len / query.compress_ratio) / query.compressed_page_size
+        (query.max_seq_len // query.compress_ratio) / query.compressed_page_size
     )
     if query.num_compressed_cache_pages < min_compressed_pages:
         raise ValueError("IsoIndex compressed KV pool cannot cover max_seq_len")
@@ -281,6 +292,11 @@ def _validate_query(
         )
     if query.max_speculative_tokens < 0:
         raise ValueError("IsoIndex speculative-token capacity must be nonnegative")
+    if query.max_speculative_tokens > query.main_page_size - query.compress_ratio:
+        raise ValueError(
+            "IsoIndex raw_ring_capacity must divide main_page_size and cover "
+            "speculative history"
+        )
     if query.position_axes not in (1, 3):
         raise ValueError("IsoIndex position_axes must be 1 or 3")
     if query.position_axes == 1:
@@ -289,6 +305,7 @@ def _validate_query(
         if query.mrope_sections is not None:
             raise ValueError("scalar-position IsoIndex cannot declare M-RoPE sections")
     else:
+        half = query.index_rotary_dim // 2
         if (
             query.mrope_sections is None
             or len(query.mrope_sections) != 3
@@ -296,12 +313,19 @@ def _validate_query(
                 type(section) is not int or section <= 0
                 for section in query.mrope_sections
             )
-            or sum(query.mrope_sections) != query.index_rotary_dim // 2
+            or sum(query.mrope_sections) != half
         ):
             raise ValueError(
                 "3-axis IsoIndex requires three positive M-RoPE sections summing to "
-                f"{query.index_rotary_dim // 2}"
+                f"{half}"
             )
+        if query.mrope_interleaved:
+            expected_sections = ((half + 2) // 3, (half + 1) // 3, half // 3)
+            if tuple(query.mrope_sections) != expected_sections:
+                raise ValueError(
+                    "interleaved IsoIndex mrope_sections must match the round-robin "
+                    f"axis counts {expected_sections}"
+                )
 
     operands = query.abi.get("operands")
     expected_ranks = {

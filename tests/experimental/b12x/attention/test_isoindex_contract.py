@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import multiprocessing
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -593,6 +594,22 @@ def test_gauges_validation_edge_cases(tmp_path: Path):
         with pytest.raises(ValueError, match="reg_frac"):
             fit_centered_bures_gauge_from_moments(m_bcast, reg_frac=bad_reg, device="cpu")
 
+    # Negative and boolean layer keys fail closed in save_gauges / save_moments.
+    for bad_key in (-1, True):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            save_gauges({bad_key: g0}, tmp_path / "bad_g.pt")
+        with pytest.raises(ValueError, match="non-negative integer"):
+            save_moments({bad_key: m_bcast}, tmp_path / "bad_m.pt")
+
+    # Empty .safetensors files fail closed consistently with .pt files.
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    empty_st = tmp_path / "empty.safetensors"
+    safetensors_torch.save_file({}, str(empty_st))
+    with pytest.raises(ValueError, match="no per-layer"):
+        load_gauges(empty_st)
+    with pytest.raises(ValueError, match="no per-layer"):
+        load_moments(empty_st)
+
     # .pt files containing top-level metadata alongside gauges/moments load cleanly.
     pt_g = tmp_path / "wrapped_gauges.pt"
     torch.save({"metadata": {"source": "test"}, "gauges": {3: g0.as_dict()}}, pt_g)
@@ -762,17 +779,62 @@ def test_catalog_registration_and_query_validation_parity():
     base_query = _query_from_caps(caps, FrozenMapping())
     TUNING.validate_query(base_query, None)
 
+    # Non-multiple-of-4 max_seq_len uses floor(max_seq_len / compress_ratio) groups
+    # consistently across Caps and TUNING.validate_query.
+    odd_caps = _make_caps(
+        max_batch=1,
+        max_raw_state_slots=1,
+        max_q_rows=1,
+        max_seq_len=129,
+        num_main_cache_pages=2,
+        num_compressed_cache_pages=1,
+        single_token_per_request=True,
+    )
+    assert odd_caps.compressed_table_width == 1
+    TUNING.validate_query(_query_from_caps(odd_caps, FrozenMapping()), None)
+
+    # Speculative horizon exceeding main_page_size - compress_ratio fails eagerly.
+    with pytest.raises(ValueError, match="raw_ring_capacity"):
+        _make_caps(max_speculative_tokens=125)
+
     for bad_kwargs in (
         {"max_seq_len": 3},
+        {"max_seq_len": (1 << 31)},
         {"max_raw_state_slots": 2},
         {"num_main_cache_pages": 1},
+        {"num_main_cache_pages": (1 << 31) + 1},
         {"num_compressed_cache_pages": 1},
+        {"num_compressed_cache_pages": (1 << 31) + 1},
+        {"max_speculative_tokens": 125},
         {"position_axes": 1, "mrope_sections": (11, 11, 10)},
         {"position_axes": 3, "mrope_sections": None},
         {"position_axes": 3, "mrope_sections": (10, 10, 10)},
+        {"position_axes": 3, "mrope_interleaved": True, "mrope_sections": (10, 10, 12)},
     ):
         with pytest.raises(ValueError):
             TUNING.validate_query(replace(base_query, **bad_kwargs), None)
+
+
+def test_bridge_launch_support_fails_closed_on_missing_prepared_key():
+    pytest.importorskip("triton")
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x.attention.isoindex._bridge import _launch_support
+
+    with pytest.raises(RuntimeError, match="prepared IsoIndex support programs are missing"):
+        _launch_support({}, "missing_key", lambda: None, (1,))
+
+    with compile_only_launches():
+        with pytest.raises(TypeError, match="mutable program map"):
+            _launch_support(
+                FrozenMapping(),
+                "k",
+                type(
+                    "_DummyKernel",
+                    (),
+                    {"warmup": staticmethod(lambda *a, **kw: None)},
+                )(),
+                (1,),
+            )
 
 
 def test_pt_save_preserves_metadata_for_gauges_and_moments(tmp_path: Path):
@@ -861,11 +923,12 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
     pytest.importorskip("triton")
     context = multiprocessing.get_context("spawn")
     # Cover SM120 decode-only (no pass1_quad), SM120 prefill 3-axis (with pass1_quad),
-    # and SM121 GB10 (101376 B SMEM) offline planning.
+    # SM121 GB10 (101376 B SMEM) decode-only, and SM121 GB10 prefill 3-axis planning.
     cases = (
         (True, 1, 4, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
         (False, 3, 72, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
         (True, 1, 4, (12, 1), 48, 101376, "NVIDIA GB10", False),
+        (False, 3, 72, (12, 1), 48, 101376, "NVIDIA GB10", True),
     )
     for case_idx, (
         single_token,
@@ -891,7 +954,11 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
             "TRITON_CACHE_DIR": str(tmp_path / f"triton_{case_idx}"),
         }
         prev = {k: os.environ.get(k) for k in env_updates}
+        prev_sys_path = list(sys.path)
         os.environ.update(env_updates)
+        for path_entry in (compat_root, repo_root):
+            if path_entry not in sys.path:
+                sys.path.insert(0, path_entry)
         try:
             proc = context.Process(
                 target=_offline_isoindex_plan_worker,
@@ -908,6 +975,7 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
             )
             proc.start()
         finally:
+            sys.path[:] = prev_sys_path
             for k, v in prev.items():
                 if v is None:
                     os.environ.pop(k, None)

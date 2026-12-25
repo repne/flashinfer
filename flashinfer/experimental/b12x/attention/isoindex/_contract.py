@@ -385,6 +385,11 @@ class Caps:
                 raise ValueError(f"{name} must be positive")
         if int(self.max_speculative_tokens) < 0:
             raise ValueError("max_speculative_tokens must be nonnegative")
+        if int(self.max_speculative_tokens) > PAGE_TOKENS - COMPRESS_RATIO:
+            raise ValueError(
+                "raw_ring_capacity must divide main_page_size and cover "
+                "speculative history"
+            )
         if not math.isfinite(float(self.rms_norm_eps)) or float(self.rms_norm_eps) <= 0:
             raise ValueError("rms_norm_eps must be finite and positive")
         if int(self.max_raw_state_slots) < int(self.max_batch):
@@ -1370,18 +1375,19 @@ def compile_isoindex(
         safe_pos = empty((rows,), torch.int64)
         safe_seq = empty((caps.max_batch + 1,), torch.int32)
         safe_raw = empty((caps.max_batch + 1,), torch.int64)
-        launch_sanitize_metadata(
-            request_ids=request_ids,
-            query_positions=positions,
-            sequence_lengths=sequence_lengths,
-            raw_state_slot_ids=raw_slots,
-            safe_request_ids=safe_req,
-            safe_query_positions=safe_pos,
-            safe_sequence_lengths=safe_seq,
-            safe_raw_state_slot_ids=safe_raw,
-            max_batch=caps.max_batch,
-            support=support,
-        )
+        if caps.single_token_per_request and int(caps.position_axes) == 1:
+            launch_sanitize_metadata(
+                request_ids=request_ids,
+                query_positions=positions,
+                sequence_lengths=sequence_lengths,
+                raw_state_slot_ids=raw_slots,
+                safe_request_ids=safe_req,
+                safe_query_positions=safe_pos,
+                safe_sequence_lengths=safe_seq,
+                safe_raw_state_slot_ids=safe_raw,
+                max_batch=caps.max_batch,
+                support=support,
+            )
         launch_sanitize_metadata(
             request_ids=request_ids,
             query_positions=positions,
@@ -1727,6 +1733,13 @@ def _bind_materialized(
         dtype=caps.kv_dtype,
         unit_inner_stride=True,
     )
+    if not (
+        _is_page_token_head_layout(main_k_cache)
+        and _is_page_token_head_layout(main_v_cache)
+    ):
+        raise ValueError(
+            "main_k_cache and main_v_cache must have non-overlapping rows"
+        )
     if nvfp4_kv:
         if k_descale is not None or v_descale is not None:
             raise ValueError(
@@ -3483,22 +3496,22 @@ def _run(
     if int(rope_positions.stride(0)) <= 0 or int(rope_positions.stride(1)) <= 0:
         raise ValueError("rope_positions must have positive row and axis strides")
     _require_non_overlapping_layout("rope_positions", rope_positions)
-    _validate_sentinel_overrides(
-        rows=rows,
-        max_batch=caps.max_batch,
-        device=caps.device,
-        require_raw_slots=_is_hero_fused_decode(
-            caps, binding.state._layout, rows, cache_only=cache_only
-        ),
-        iso_request_ids=iso_request_ids,
-        iso_query_positions=iso_query_positions,
-        iso_sequence_lengths=iso_sequence_lengths,
-        iso_raw_state_slot_ids=iso_raw_state_slot_ids,
-    )
 
     gauge = binding.gauge
     tables = binding.tables
-    if not torch.compiler.is_compiling():
+    if programs is not None:
+        _validate_sentinel_overrides(
+            rows=rows,
+            max_batch=caps.max_batch,
+            device=caps.device,
+            require_raw_slots=_is_hero_fused_decode(
+                caps, binding.state._layout, rows, cache_only=cache_only
+            ),
+            iso_request_ids=iso_request_ids,
+            iso_query_positions=iso_query_positions,
+            iso_sequence_lengths=iso_sequence_lengths,
+            iso_raw_state_slot_ids=iso_raw_state_slot_ids,
+        )
         _require_runtime_abi(
             binding.state.abi,
             caps,
@@ -3574,8 +3587,6 @@ def _run(
             iso_sequence_lengths=iso_sequence_lengths,
             iso_raw_state_slot_ids=iso_raw_state_slot_ids,
         )
-
-    if programs is not None:
         _isoindex_run_impl(
             state=binding.state,
             programs=programs,
@@ -3710,32 +3721,6 @@ def _run_attention(
             shape=shape,
             dtype=dtype,
             contiguous=True,
-        )
-    if not torch.compiler.is_compiling():
-        _require_attention_abi(
-            binding.state.abi,
-            caps,
-            request_ids=request_ids,
-            main_k_cache=binding.main_k_cache,
-            main_v_cache=binding.main_v_cache,
-            main_block_table=binding.main_block_table,
-            main_k_scales=binding.main_k_scales,
-            main_v_scales=binding.main_v_scales,
-        )
-        _check_attention_aliases(
-            scratch=binding.scratch,
-            output=binding.output,
-            query=query,
-            request_ids=request_ids,
-            query_positions=query_positions,
-            main_k_cache=binding.main_k_cache,
-            main_v_cache=binding.main_v_cache,
-            k_descale=binding.k_descale,
-            v_descale=binding.v_descale,
-            main_k_scales=binding.main_k_scales,
-            main_v_scales=binding.main_v_scales,
-            main_block_table=binding.main_block_table,
-            selected_positions=binding.selected_positions,
         )
     _isoindex_attention_op(
         binding.plan.handle,
@@ -3891,60 +3876,8 @@ def select_groups(
     if int(rope_positions.stride(0)) <= 0 or int(rope_positions.stride(1)) <= 0:
         raise ValueError("rope_positions must have positive row and axis strides")
     _require_non_overlapping_layout("rope_positions", rope_positions)
-    _validate_sentinel_overrides(
-        rows=rows,
-        max_batch=caps.max_batch,
-        device=caps.device,
-        require_raw_slots=False,
-        iso_request_ids=iso_request_ids,
-        iso_query_positions=iso_query_positions,
-        iso_sequence_lengths=iso_sequence_lengths,
-        iso_raw_state_slot_ids=None,
-    )
     gauge = binding.gauge
     tables = binding.tables
-    if not torch.compiler.is_compiling():
-        _require_selection_abi(
-            binding.state.abi,
-            request_ids=request_ids,
-            rope_positions=rope_positions,
-            index_query=index_query,
-            isoindex_msb=binding.isoindex_msb,
-            isoindex_lsb=binding.isoindex_lsb,
-            isoindex_scale=binding.isoindex_scale,
-            compressed_block_table=binding.compressed_block_table,
-            index_q_norm_weight=binding.index_q_norm_weight,
-            rope_cos=binding.rope_cos,
-            rope_sin=binding.rope_sin,
-        )
-        _check_select_groups_aliases(
-            scratch=binding.scratch,
-            index_query=index_query,
-            request_ids=request_ids,
-            query_positions=query_positions,
-            rope_positions=rope_positions,
-            sequence_lengths=sequence_lengths,
-            isoindex_msb=binding.isoindex_msb,
-            isoindex_lsb=binding.isoindex_lsb,
-            isoindex_scale=binding.isoindex_scale,
-            compressed_block_table=binding.compressed_block_table,
-            index_q_norm_weight=binding.index_q_norm_weight,
-            rope_cos=binding.rope_cos,
-            rope_sin=binding.rope_sin,
-            gauge_tensors=_gauge_named_tensors(
-                gauge.mu_k_nope,
-                gauge.gq_rope,
-                gauge.gk_rope,
-                gauge.GQ_nope,
-                gauge.GK_nope,
-                gauge.rad128,
-            ),
-            tables_lut=tables.lut,
-            tables_sub_thresh=tables.sub_thresh,
-            iso_request_ids=iso_request_ids,
-            iso_query_positions=iso_query_positions,
-            iso_sequence_lengths=iso_sequence_lengths,
-        )
     _isoindex_select_groups_op(
         binding.plan.handle,
         index_query,

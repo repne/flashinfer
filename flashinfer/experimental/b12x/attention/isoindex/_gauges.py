@@ -284,12 +284,11 @@ class IsoIndexMoments:
         target = torch.device(device)
         return IsoIndexMoments(
             n_k=float(self.n_k),
-            mu_k_nope=self.mu_k_nope.to(device=target, dtype=torch.float64).contiguous(),
-            cov_k_nope=self.cov_k_nope.to(device=target, dtype=torch.float64).contiguous(),
-            k_pair=self.k_pair.to(device=target, dtype=torch.float64).contiguous(),
             n_q=float(self.n_q),
-            cov_q_nope=self.cov_q_nope.to(device=target, dtype=torch.float64).contiguous(),
-            q_pair=self.q_pair.to(device=target, dtype=torch.float64).contiguous(),
+            **{
+                name: getattr(self, name).to(device=target, dtype=torch.float64).contiguous()
+                for name in MOMENT_TENSOR_FIELDS
+            },
         )
 
 
@@ -687,6 +686,10 @@ def _extract_raw_layer_maps(path: Path) -> dict[int, dict[str, torch.Tensor]]:
             layer_part, field_name = full_key.rsplit(".", 1)
             layer_idx = _parse_layer_id(layer_part)
             grouped.setdefault(layer_idx, {})[field_name] = tensor
+        if not grouped:
+            raise ValueError(
+                f"IsoIndex gauge file {path} contains no per-layer entries"
+            )
         return grouped
 
     payload = torch.load(str(path), map_location="cpu", weights_only=True)
@@ -802,7 +805,7 @@ def load_gauges(
         for mat_name in ("GQ_nope", "GK_nope"):
             mat = tensors[mat_name]
             sym_err = float((mat - mat.T).abs().max().item())
-            if sym_err > 1e-6:
+            if not math.isfinite(sym_err) or sym_err > 1e-6:
                 raise ValueError(
                     f"IsoIndex gauge layer {layer_idx}.{mat_name} is not symmetric "
                     f"(max |G - G^T| = {sym_err:.3e})"
@@ -828,6 +831,26 @@ def _atomic_tmp_path(target: Path) -> Path:
     return target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
 
 
+def _normalize_layer_items(
+    mapping: Mapping[int, object],
+    *,
+    fn_name: str,
+) -> list[tuple[int, object]]:
+    seen: set[int] = set()
+    items: list[tuple[int, object]] = []
+    for raw_key, value in mapping.items():
+        if isinstance(raw_key, bool) or not isinstance(raw_key, int) or raw_key < 0:
+            raise ValueError(
+                f"{fn_name} layer key must be a non-negative integer, got {raw_key!r}"
+            )
+        if raw_key in seen:
+            raise ValueError(f"{fn_name} received duplicate layer key {raw_key}")
+        seen.add(raw_key)
+        items.append((raw_key, value))
+    items.sort(key=lambda item: item[0])
+    return items
+
+
 def save_gauges(
     gauges: Mapping[int, IsoIndexGauge],
     path: str | Path,
@@ -839,11 +862,10 @@ def save_gauges(
     if not gauges:
         raise ValueError("save_gauges requires at least one layer gauge")
     resolved = Path(path)
-    ordered_items = sorted(gauges.items(), key=lambda item: int(item[0]))
-    ordered_layers = [int(li) for li, _ in ordered_items]
+    ordered_items = _normalize_layer_items(gauges, fn_name="save_gauges")
+    ordered_layers = [li for li, _ in ordered_items]
     cpu_gauges: dict[int, IsoIndexGauge] = {}
-    for raw_key, raw_g in ordered_items:
-        li = int(raw_key)
+    for li, raw_g in ordered_items:
         if not isinstance(raw_g, IsoIndexGauge):
             raise TypeError(
                 f"save_gauges layer {li} must be IsoIndexGauge, got {type(raw_g).__name__}"
@@ -895,11 +917,10 @@ def save_moments(
     if not moments:
         raise ValueError("save_moments requires at least one layer")
     resolved = Path(path)
-    ordered_items = sorted(moments.items(), key=lambda item: int(item[0]))
-    ordered_layers = [int(li) for li, _ in ordered_items]
+    ordered_items = _normalize_layer_items(moments, fn_name="save_moments")
+    ordered_layers = [li for li, _ in ordered_items]
     cpu_moments: dict[int, IsoIndexMoments] = {}
-    for raw_key, raw_m in ordered_items:
-        li = int(raw_key)
+    for li, raw_m in ordered_items:
         if not isinstance(raw_m, IsoIndexMoments):
             raise TypeError(
                 f"save_moments layer {li} must be IsoIndexMoments, got {type(raw_m).__name__}"
