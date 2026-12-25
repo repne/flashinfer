@@ -74,10 +74,13 @@ INDEX_HEADS = 4
 INDEX_HEAD_DIM = 128
 INDEX_ROTARY_DIM = 64
 HIST_BINS = 1024
-_DECODE_DIRECT_ROW_CAP = 64
+_DECODE_DIRECT_ROW_CAP = 128
+_DEFAULT_DECODE_WORKSPACE_ROWS = 64
 _DEFAULT_DECODE_WORKSPACE_BYTES = 128 << 20
 _DEFAULT_PREFILL_WORKSPACE_BYTES = 256 << 20
 _PREFILL_WORKSPACE_MAX_ROWS = 4096
+_MAX_CANDS_PER_ROW_CAP = 32768
+_MAX_CAPPED_Z_PARAM = 3.0
 
 
 def _lsb_bytes_per_group(lsb_bits: int) -> int:
@@ -569,6 +572,8 @@ class Caps:
 class _ScratchLayout:
     workspace_q_rows: int
     max_batch_groups: int
+    max_cands_per_row: int
+    max_cand_entries: int
     max_pack_groups: int
     max_split_row_product: int
     q_tilde_offset: int
@@ -583,7 +588,6 @@ class _ScratchLayout:
     cand_scores_offset: int
     counters_offset: int
     staging_q_offset: int | None
-    staging_k_offset: int | None
     pack_k_offset: int
     pack_slots_offset: int
     safe_req_offset: int
@@ -591,16 +595,23 @@ class _ScratchLayout:
     safe_seq_offset: int
     safe_raw_slots_offset: int
     topk_group_ids_offset: int
+    topk_group_scores_offset: int
     partial_output_offset: int
     partial_lse_offset: int
     total_nbytes: int
-    # Stringify byte offset so AOTAutograd parses it as a concrete int rather than
-    # promoting it to a SymInt across multi-plan torch.compile traces (mirrors qsa).
+    # Stringify byte offsets so AOTAutograd parses them as concrete ints rather than
+    # promoting them to SymInts across multi-plan torch.compile traces (mirrors qsa).
     topk_group_ids_offset_key: str = field(init=False, repr=False, compare=False)
+    topk_group_scores_offset_key: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(
             self, "topk_group_ids_offset_key", str(int(self.topk_group_ids_offset))
+        )
+        object.__setattr__(
+            self,
+            "topk_group_scores_offset_key",
+            str(int(self.topk_group_scores_offset)),
         )
 
 
@@ -611,10 +622,8 @@ def _use_collapse_by_4(caps: Caps) -> bool:
 def _use_decode_selector(
     caps: Caps, layout: _ScratchLayout, rows: int
 ) -> bool:
-    return (
-        int(rows) <= _DECODE_DIRECT_ROW_CAP
-        and int(rows) * int(caps.max_groups) <= int(layout.max_batch_groups)
-    )
+    del caps, layout
+    return int(rows) <= _DECODE_DIRECT_ROW_CAP
 
 
 def _is_hero_fused_decode(
@@ -632,31 +641,9 @@ def _is_hero_fused_decode(
     )
 
 
-def _abi_staging_needs(
-    caps: Caps, abi: FrozenMapping | None
-) -> tuple[bool, bool, bool]:
-    """Return ``(q_strided, need_staging_q, need_hero_stage)`` from static ABI."""
-    if abi is None:
-        q_strided = False
-        k_strided = False
-    else:
-        operands = abi["operands"] if "operands" in abi else abi
-        q_strided = tuple(operands["index_query"]["strides"]) != (
-            INDEX_HEADS * INDEX_HEAD_DIM,
-            INDEX_HEAD_DIM,
-            1,
-        )
-        k_strided = tuple(operands["raw_index_key"]["strides"]) != (
-            INDEX_HEAD_DIM,
-            1,
-        )
-    need_hero_stage = (
-        bool(caps.single_token_per_request)
-        and int(caps.position_axes) == 1
-        and (q_strided or k_strided)
-    )
-    need_staging_q = (int(caps.position_axes) == 3) or q_strided or need_hero_stage
-    return q_strided, need_staging_q, need_hero_stage
+def _need_staging_q(caps: Caps) -> bool:
+    """Only 3-axis MRoPE query preparation requires a separate staging buffer."""
+    return int(caps.position_axes) == 3
 
 
 def _target_splits(caps: Caps, rows: int, *, split_cta_cap: int = 0) -> tuple[int, int]:
@@ -671,11 +658,12 @@ def _scratch_layout(
     abi: FrozenMapping | None = None,
     split_cta_cap: int = 0,
 ) -> _ScratchLayout:
+    del abi
     max_q_rows = int(caps.max_q_rows)
     max_groups = int(caps.max_groups)
     default_budget = (
         _DEFAULT_DECODE_WORKSPACE_BYTES
-        if max_q_rows <= _DECODE_DIRECT_ROW_CAP
+        if max_q_rows <= _DEFAULT_DECODE_WORKSPACE_ROWS
         else _DEFAULT_PREFILL_WORKSPACE_BYTES
     )
     budget_bytes = (
@@ -683,11 +671,24 @@ def _scratch_layout(
         if caps.score_workspace_bytes is None
         else int(caps.score_workspace_bytes)
     )
-    # Four 4-byte arrays (lu_scratch, surv_ids, cand_ids, cand_scores) = 16 B/entry.
-    max_batch_groups = min(
-        max_q_rows * max_groups,
-        max(max_groups, budget_bytes // 16),
-    )
+    full_bytes = max_q_rows * max_groups * 16
+    if full_bytes <= budget_bytes or float(caps.z_param) > _MAX_CAPPED_Z_PARAM:
+        # Four 4-byte arrays (lu_scratch, surv_ids, cand_ids, cand_scores) = 16 B/entry.
+        max_cands_per_row = max_groups
+        max_batch_groups = min(
+            max_q_rows * max_groups,
+            max(max_groups, budget_bytes // 16),
+        )
+        max_cand_entries = max_batch_groups
+    else:
+        # Cap per-row candidate arrays at 32,768 (64x the 512 budget; uncapped through 128K
+        # context and >=12.5% survivor capacity at 1M) so lu_scratch (4 B/entry) fits ~3x
+        # more query rows per slice within the same scratch budget.
+        max_cands_per_row = min(max_groups, _MAX_CANDS_PER_ROW_CAP)
+        bytes_per_row = max_groups * 4 + max_cands_per_row * 12
+        rows_fit = min(max_q_rows, max(1, budget_bytes // bytes_per_row))
+        max_batch_groups = rows_fit * max_groups
+        max_cand_entries = rows_fit * max_cands_per_row
     workspace_q_rows = min(max_q_rows, _PREFILL_WORKSPACE_MAX_ROWS)
     max_pack_groups = (
         math.ceil(max_q_rows / COMPRESS_RATIO)
@@ -698,7 +699,7 @@ def _scratch_layout(
         rows * _target_splits(caps, rows, split_cta_cap=split_cta_cap)[1]
         for rows in range(1, min(workspace_q_rows, split_row_limit(caps.kv_heads)) + 1)
     )
-    _, need_staging_q, need_hero_stage = _abi_staging_needs(caps, abi)
+    need_staging_q = _need_staging_q(caps)
 
     offset = 0
 
@@ -715,16 +716,13 @@ def _scratch_layout(
     hist_U_offset = alloc(workspace_q_rows * HIST_BINS * 4)
     lu_scratch_offset = alloc(max_batch_groups * 4)
     thresh_offset = alloc(workspace_q_rows * 2 * 4)
-    surv_ids_offset = alloc(max_batch_groups * 4)
-    cand_ids_offset = alloc(max_batch_groups * 4)
-    cand_scores_offset = alloc(max_batch_groups * 4)
+    surv_ids_offset = alloc(max_cand_entries * 4)
+    cand_ids_offset = alloc(max_cand_entries * 4)
+    cand_scores_offset = alloc(max_cand_entries * 4)
     counters_offset = alloc(workspace_q_rows * 2 * 4)
 
     staging_q_offset = (
         alloc(max_q_rows * INDEX_HEADS * INDEX_HEAD_DIM * 2) if need_staging_q else None
-    )
-    staging_k_offset = (
-        alloc(max_q_rows * INDEX_HEAD_DIM * 2) if need_hero_stage else None
     )
     pack_k_offset = alloc(max_pack_groups * INDEX_HEAD_DIM * 2)
     pack_slots_offset = alloc(max_pack_groups * 4)
@@ -735,6 +733,7 @@ def _scratch_layout(
     safe_raw_slots_offset = alloc((int(caps.max_batch) + 1) * 8)
 
     topk_group_ids_offset = alloc(max_q_rows * BUDGET_GROUPS * 4)
+    topk_group_scores_offset = alloc(max_q_rows * BUDGET_GROUPS * 4)
 
     partial_output_offset = alloc(
         max_split_row_product * int(caps.q_heads) * int(caps.head_dim) * 4
@@ -744,6 +743,8 @@ def _scratch_layout(
     return _ScratchLayout(
         workspace_q_rows=workspace_q_rows,
         max_batch_groups=max_batch_groups,
+        max_cands_per_row=max_cands_per_row,
+        max_cand_entries=max_cand_entries,
         max_pack_groups=max_pack_groups,
         max_split_row_product=max_split_row_product,
         q_tilde_offset=q_tilde_offset,
@@ -758,7 +759,6 @@ def _scratch_layout(
         cand_scores_offset=cand_scores_offset,
         counters_offset=counters_offset,
         staging_q_offset=staging_q_offset,
-        staging_k_offset=staging_k_offset,
         pack_k_offset=pack_k_offset,
         pack_slots_offset=pack_slots_offset,
         safe_req_offset=safe_req_offset,
@@ -766,6 +766,7 @@ def _scratch_layout(
         safe_seq_offset=safe_seq_offset,
         safe_raw_slots_offset=safe_raw_slots_offset,
         topk_group_ids_offset=topk_group_ids_offset,
+        topk_group_scores_offset=topk_group_scores_offset,
         partial_output_offset=partial_output_offset,
         partial_lse_offset=partial_lse_offset,
         total_nbytes=_align_up(offset),
@@ -797,7 +798,7 @@ class IsoIndexPrograms:
 
 @dataclass(frozen=True)
 class LocalSelection:
-    """Row-shard IsoIndex top-512 group IDs for TP-sharded prefill AllGather."""
+    """Sharded IsoIndex top-512 group IDs (and optional comparable FP32 scores)."""
 
     group_ids: torch.Tensor
     scores: torch.Tensor | None = None
@@ -1183,6 +1184,7 @@ def _make_ws_facade(
     lsb_bits: int,
     selected_positions: torch.Tensor | None,
     out_group_ids: torch.Tensor | None = None,
+    out_group_scores: torch.Tensor | None = None,
     tables_lut: torch.Tensor,
     tables_sub_thresh: torch.Tensor,
 ):
@@ -1191,6 +1193,7 @@ def _make_ws_facade(
 
     ws_rows = int(layout.workspace_q_rows)
     bg = int(layout.max_batch_groups)
+    ce = int(layout.max_cand_entries)
     q_fp8 = _scratch_view(
         scratch,
         offset_bytes=layout.q_fp8_offset,
@@ -1244,19 +1247,19 @@ def _make_ws_facade(
         surv_ids=_scratch_view(
             scratch,
             offset_bytes=layout.surv_ids_offset,
-            shape=(bg,),
+            shape=(ce,),
             dtype=torch.int32,
         ),
         cand_ids=_scratch_view(
             scratch,
             offset_bytes=layout.cand_ids_offset,
-            shape=(bg,),
+            shape=(ce,),
             dtype=torch.int32,
         ),
         cand_scores=_scratch_view(
             scratch,
             offset_bytes=layout.cand_scores_offset,
-            shape=(bg,),
+            shape=(ce,),
             dtype=torch.float32,
         ),
         counters=_scratch_view(
@@ -1278,6 +1281,8 @@ def _make_ws_facade(
         selected_positions=selected_positions,
         lut=tables_lut,
         sub_thresh=tables_sub_thresh,
+        max_cands_per_row=int(layout.max_cands_per_row),
+        out_group_scores=out_group_scores,
     )
 
 
@@ -1297,7 +1302,6 @@ def compile_isoindex(
     from ._bridge import (
         launch_extract_completed_groups,
         launch_sanitize_metadata,
-        launch_stage_strided_qk,
     )
     from ._cutedsl import compile_cutedsl_kernels
 
@@ -1450,31 +1454,11 @@ def compile_isoindex(
             max_batch=caps.max_batch,
             support=support,
         )
-        q_strided, need_staging_q, need_hero_stage = _abi_staging_needs(caps, query.abi)
         staging_q = (
             empty((rows, INDEX_HEADS, INDEX_HEAD_DIM), torch.bfloat16)
-            if need_staging_q
+            if _need_staging_q(caps)
             else None
         )
-        if need_hero_stage:
-            assert staging_q is not None
-            staging_k = empty((rows, INDEX_HEAD_DIM), torch.bfloat16)
-            launch_stage_strided_qk(
-                index_query=index_q,
-                raw_index_key=raw_key,
-                out_index_query=staging_q,
-                out_raw_index_key=staging_k,
-                support=support,
-            )
-        if q_strided and int(caps.position_axes) == 1:
-            assert staging_q is not None
-            launch_stage_strided_qk(
-                index_query=index_q,
-                raw_index_key=None,
-                out_index_query=staging_q,
-                out_raw_index_key=None,
-                support=support,
-            )
         pack_k = empty((layout.max_pack_groups, INDEX_HEAD_DIM), torch.bfloat16)
         pack_slots = empty((layout.max_pack_groups,), torch.int32)
         launch_extract_completed_groups(
@@ -2205,9 +2189,8 @@ def _prepare_query_input(
     rope_sin: torch.Tensor,
     scratch: torch.Tensor,
 ) -> tuple[torch.Tensor, bool]:
-    """Return contiguous ``[rows, 4, 128]`` BF16 query and whether CuTeDSL should apply norm+RoPE."""
+    """Return ``[rows, 4, 128]`` BF16 query and whether CuTeDSL should apply norm+RoPE."""
     from ..qsa._kernels import launch_prepare_index_query
-    from ._bridge import launch_stage_strided_qk
 
     rows = int(index_query.shape[0])
     if int(caps.position_axes) == 3:
@@ -2230,23 +2213,7 @@ def _prepare_query_input(
             _prepared=programs.qsa_support,
         )
         return q_in, False
-    if index_query.is_contiguous():
-        return index_query, True
-    assert layout.staging_q_offset is not None
-    q_in = _scratch_view(
-        scratch,
-        offset_bytes=layout.staging_q_offset,
-        shape=(rows, INDEX_HEADS, INDEX_HEAD_DIM),
-        dtype=torch.bfloat16,
-    )
-    launch_stage_strided_qk(
-        index_query=index_query,
-        raw_index_key=None,
-        out_index_query=q_in,
-        out_raw_index_key=None,
-        support=programs.support,
-    )
-    return q_in, True
+    return index_query, True
 
 
 def _check_run_aliases(
@@ -2606,6 +2573,8 @@ def _launch_stage1_selector(
     rope_sin: torch.Tensor,
     selected_positions_out: torch.Tensor | None,
     topk_group_ids_out: torch.Tensor,
+    topk_group_scores_out: torch.Tensor | None = None,
+    return_scores: bool = False,
 ) -> None:
     from . import _cutedsl
 
@@ -2626,6 +2595,9 @@ def _launch_stage1_selector(
         rope_cos=rope_cos if apply_norm_rope else None,
         rope_sin=rope_sin if apply_norm_rope else None,
         rms_eps=float(caps.rms_norm_eps),
+        out_group_ids_out=topk_group_ids_out,
+        out_group_scores_out=topk_group_scores_out,
+        return_scores=bool(return_scores),
         programs=programs.cutedsl,
     )
     if _use_decode_selector(caps, layout, rows):
@@ -2634,7 +2606,6 @@ def _launch_stage1_selector(
         _cutedsl.select_positions_prefill_cutedsl(
             **common,
             selected_positions_out=selected_positions_out,
-            out_group_ids_out=topk_group_ids_out,
         )
 
 
@@ -2693,7 +2664,7 @@ def _isoindex_run_impl(
     del num_accepted_tokens
     from . import _cutedsl
     from ..qsa._kernels import launch_commit_raw_ring
-    from ._bridge import launch_extract_completed_groups, launch_stage_strided_qk
+    from ._bridge import launch_extract_completed_groups
 
     caps = state.caps
     layout = state._layout
@@ -2745,42 +2716,17 @@ def _isoindex_run_impl(
                 layout=layout,
                 support=programs.support,
             )
-            if index_query.is_contiguous() and raw_index_key.is_contiguous():
-                q_in = index_query
-                k_in = raw_index_key
-            else:
-                assert layout.staging_q_offset is not None
-                assert layout.staging_k_offset is not None
-                q_in = _scratch_view(
-                    scratch,
-                    offset_bytes=layout.staging_q_offset,
-                    shape=(rows, INDEX_HEADS, INDEX_HEAD_DIM),
-                    dtype=torch.bfloat16,
-                )
-                k_in = _scratch_view(
-                    scratch,
-                    offset_bytes=layout.staging_k_offset,
-                    shape=(rows, INDEX_HEAD_DIM),
-                    dtype=torch.bfloat16,
-                )
-                launch_stage_strided_qk(
-                    index_query=index_query,
-                    raw_index_key=raw_index_key,
-                    out_index_query=q_in,
-                    out_raw_index_key=k_in,
-                    support=programs.support,
-                )
             _cutedsl.select_positions_cutedsl(
                 pool=pool,
                 ws=ws,
                 gauge=gauge,
-                index_query=q_in,
+                index_query=index_query,
                 comp_block_table=compressed_block_table,
                 query_positions=safe_pos,
                 sequence_lengths=safe_seq,
                 request_ids=safe_req,
                 rope_positions=rope_positions,
-                raw_index_key=k_in,
+                raw_index_key=raw_index_key,
                 raw_state_slot_ids=safe_raw,
                 raw_k_ring=raw_k_ring,
                 raw_logical_positions=raw_logical_positions,
@@ -3228,6 +3174,7 @@ def _isoindex_select_groups_op(
     iso_request_ids: torch.Tensor | None = None,
     iso_query_positions: torch.Tensor | None = None,
     iso_sequence_lengths: torch.Tensor | None = None,
+    return_scores: bool = False,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.isoindex", index_query.device
@@ -3308,6 +3255,16 @@ def _isoindex_select_groups_op(
         shape=(int(caps.max_q_rows), BUDGET_GROUPS),
         dtype=torch.int32,
     )
+    topk_group_scores = (
+        _scratch_view(
+            scratch,
+            offset_bytes=layout.topk_group_scores_offset,
+            shape=(int(caps.max_q_rows), BUDGET_GROUPS),
+            dtype=torch.float32,
+        )
+        if return_scores
+        else None
+    )
     ws = _make_ws_facade(
         scratch,
         layout,
@@ -3315,6 +3272,7 @@ def _isoindex_select_groups_op(
         lsb_bits=caps.lsb_bits,
         selected_positions=None,
         out_group_ids=topk_group_ids[:rows],
+        out_group_scores=topk_group_scores[:rows] if topk_group_scores is not None else None,
         tables_lut=tables_lut,
         tables_sub_thresh=tables_sub_thresh,
     )
@@ -3366,6 +3324,10 @@ def _isoindex_select_groups_op(
             rope_sin=rope_sin,
             selected_positions_out=None,
             topk_group_ids_out=topk_group_ids[:rows],
+            topk_group_scores_out=(
+                topk_group_scores[:rows] if topk_group_scores is not None else None
+            ),
+            return_scores=bool(return_scores),
         )
 
 
@@ -3396,6 +3358,7 @@ def _isoindex_select_groups_fake(
     iso_request_ids: torch.Tensor | None = None,
     iso_query_positions: torch.Tensor | None = None,
     iso_sequence_lengths: torch.Tensor | None = None,
+    return_scores: bool = False,
 ) -> None:
     return None
 
@@ -3900,8 +3863,9 @@ def select_groups(
     iso_request_ids: torch.Tensor | None = None,
     iso_query_positions: torch.Tensor | None = None,
     iso_sequence_lengths: torch.Tensor | None = None,
+    return_scores: bool = False,
 ) -> LocalSelection:
-    """Score populated IsoIndex bit-plane caches and return top-512 group IDs."""
+    """Score populated IsoIndex bit-plane caches and return top-512 group IDs (and optional scores)."""
     if not isinstance(binding, Binding) or not isinstance(binding.plan, Plan):
         raise TypeError("IsoIndex select_groups requires a prepared binding")
     if binding.selection_stream is not None:
@@ -3940,6 +3904,7 @@ def select_groups(
     _require_non_overlapping_layout("rope_positions", rope_positions)
     gauge = binding.gauge
     tables = binding.tables
+    want_scores = bool(return_scores)
     _isoindex_select_groups_op(
         binding.plan.handle,
         index_query,
@@ -3966,6 +3931,7 @@ def select_groups(
         iso_request_ids,
         iso_query_positions,
         iso_sequence_lengths,
+        want_scores,
     )
     layout = binding.state._layout
     indices_offset = (
@@ -3979,7 +3945,21 @@ def select_groups(
         shape=(rows, BUDGET_GROUPS),
         dtype=torch.int32,
     )
-    return LocalSelection(group_ids=group_ids, scores=None)
+    if want_scores:
+        scores_offset = (
+            int(layout.topk_group_scores_offset_key)
+            if torch.compiler.is_compiling()
+            else int(layout.topk_group_scores_offset)
+        )
+        scores = _scratch_view(
+            binding.scratch,
+            offset_bytes=scores_offset,
+            shape=(rows, BUDGET_GROUPS),
+            dtype=torch.float32,
+        )
+    else:
+        scores = None
+    return LocalSelection(group_ids=group_ids, scores=scores)
 
 
 def is_supported(device: torch.device | str | None = None) -> bool:

@@ -478,6 +478,7 @@ class _IsoIndexTransformMixin:
         table_stride,
         rope_pos_row_stride,
         rope_cos_rows,
+        rk_row_stride,
         rms_eps,
         g_sm,
         k_sm,
@@ -507,7 +508,7 @@ class _IsoIndexTransformMixin:
                 state_slot = Int64(raw_state_slot_ids[req_id])
                 if state_slot >= Int64(0):
                     rpos = Int64(q_rope_positions[b.to(Int64) * rope_pos_row_stride])
-                    rk_base = b.to(Int64) * Int64(128)
+                    rk_base = b.to(Int64) * rk_row_stride
                     k0_bf = BFloat16(raw_index_key[rk_base + lane.to(Int64)])
                     k1_bf = BFloat16(raw_index_key[rk_base + (lane + Int32(32)).to(Int64)])
                     k2_bf = BFloat16(raw_index_key[rk_base + (lane + Int32(64)).to(Int64)])
@@ -666,6 +667,7 @@ class _IsoIndexTransformMixin:
         lane,
         rope_pos_row_stride,
         rope_cos_rows,
+        q_row_stride,
         rms_eps,
         g_sm,
         q_sm,
@@ -680,11 +682,12 @@ class _IsoIndexTransformMixin:
         if tid < Int32(2):
             counters[b.to(Int64) * Int64(2) + tid.to(Int64)] = Int32(0)
 
-        q_base = (b.to(Int64) * Int64(4) + h.to(Int64)) * Int64(128)
-        v0 = Float32(q_in[q_base + lane.to(Int64)])
-        v1 = Float32(q_in[q_base + (lane + Int32(32)).to(Int64)])
-        v2 = Float32(q_in[q_base + (lane + Int32(64)).to(Int64)])
-        v3 = Float32(q_in[q_base + (lane + Int32(96)).to(Int64)])
+        q_in_base = b.to(Int64) * q_row_stride + h.to(Int64) * Int64(128)
+        q_out_base = (b.to(Int64) * Int64(4) + h.to(Int64)) * Int64(128)
+        v0 = Float32(q_in[q_in_base + lane.to(Int64)])
+        v1 = Float32(q_in[q_in_base + (lane + Int32(32)).to(Int64)])
+        v2 = Float32(q_in[q_in_base + (lane + Int32(64)).to(Int64)])
+        v3 = Float32(q_in[q_in_base + (lane + Int32(96)).to(Int64)])
         mu0 = Float32(mu_k_nope[lane.to(Int64)])
         mu1 = Float32(mu_k_nope[(lane + Int32(32)).to(Int64)])
         gqr0 = Float32(gq_rope[lane.to(Int64)])
@@ -737,10 +740,10 @@ class _IsoIndexTransformMixin:
         q_sm[h * Int32(128) + lane + Int32(64)] = y2
         q_sm[h * Int32(128) + lane + Int32(96)] = y3
 
-        q_tilde_out[q_base + lane.to(Int64)] = y0
-        q_tilde_out[q_base + (lane + Int32(32)).to(Int64)] = y1
-        q_tilde_out[q_base + (lane + Int32(64)).to(Int64)] = y2
-        q_tilde_out[q_base + (lane + Int32(96)).to(Int64)] = y3
+        q_tilde_out[q_out_base + lane.to(Int64)] = y0
+        q_tilde_out[q_out_base + (lane + Int32(32)).to(Int64)] = y1
+        q_tilde_out[q_out_base + (lane + Int32(64)).to(Int64)] = y2
+        q_tilde_out[q_out_base + (lane + Int32(96)).to(Int64)] = y3
 
         am = fmax_f32(
             fmax_f32(fabs_f32(y0), fabs_f32(y1)),
@@ -755,12 +758,12 @@ class _IsoIndexTransformMixin:
 
         p01 = cvt_f32x2_to_e4m3x2_u32(y1 * inv_sq, y0 * inv_sq)
         p23 = cvt_f32x2_to_e4m3x2_u32(y3 * inv_sq, y2 * inv_sq)
-        q_fp8_out[q_base + lane.to(Int64)] = (p01 & Uint32(0xFF)).to(Uint8)
-        q_fp8_out[q_base + (lane + Int32(32)).to(Int64)] = (
+        q_fp8_out[q_out_base + lane.to(Int64)] = (p01 & Uint32(0xFF)).to(Uint8)
+        q_fp8_out[q_out_base + (lane + Int32(32)).to(Int64)] = (
             (p01 >> Uint32(8)) & Uint32(0xFF)
         ).to(Uint8)
-        q_fp8_out[q_base + (lane + Int32(64)).to(Int64)] = (p23 & Uint32(0xFF)).to(Uint8)
-        q_fp8_out[q_base + (lane + Int32(96)).to(Int64)] = (
+        q_fp8_out[q_out_base + (lane + Int32(64)).to(Int64)] = (p23 & Uint32(0xFF)).to(Uint8)
+        q_fp8_out[q_out_base + (lane + Int32(96)).to(Int64)] = (
             (p23 >> Uint32(8)) & Uint32(0xFF)
         ).to(Uint8)
 
@@ -1035,10 +1038,11 @@ class IsoIndexPrepKernel(_IsoIndexTransformMixin):
         B: Int32,
         rope_pos_row_stride: Int64,
         rope_cos_rows: Int64,
+        q_row_stride: Int64,
         rms_eps: Float32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, rope_pos_row_stride, rope_cos_rows, rms_eps).launch(
+        self.kernel(ptrs, rope_pos_row_stride, rope_cos_rows, q_row_stride, rms_eps).launch(
             grid=(B, 1, 1), block=(128, 1, 1), stream=stream
         )
 
@@ -1048,6 +1052,7 @@ class IsoIndexPrepKernel(_IsoIndexTransformMixin):
         ptrs: tuple,
         rope_pos_row_stride: Int64,
         rope_cos_rows: Int64,
+        q_row_stride: Int64,
         rms_eps: Float32,
     ):
         (
@@ -1099,6 +1104,7 @@ class IsoIndexPrepKernel(_IsoIndexTransformMixin):
             lane,
             rope_pos_row_stride,
             rope_cos_rows,
+            q_row_stride,
             rms_eps,
             g_sm,
             q_sm,
@@ -1126,6 +1132,8 @@ class IsoIndexCommitAndPrepKernel(_IsoIndexTransformMixin):
         table_stride: Int64,
         rope_pos_row_stride: Int64,
         rope_cos_rows: Int64,
+        q_row_stride: Int64,
+        rk_row_stride: Int64,
         rms_eps: Float32,
         stream: cuda.CUstream,
     ):
@@ -1138,6 +1146,8 @@ class IsoIndexCommitAndPrepKernel(_IsoIndexTransformMixin):
             table_stride,
             rope_pos_row_stride,
             rope_cos_rows,
+            q_row_stride,
+            rk_row_stride,
             rms_eps,
         ).launch(grid=(total_blocks, 1, 1), block=(128, 1, 1), stream=stream)
 
@@ -1151,6 +1161,8 @@ class IsoIndexCommitAndPrepKernel(_IsoIndexTransformMixin):
         table_stride: Int64,
         rope_pos_row_stride: Int64,
         rope_cos_rows: Int64,
+        q_row_stride: Int64,
+        rk_row_stride: Int64,
         rms_eps: Float32,
     ):
         (
@@ -1225,6 +1237,7 @@ class IsoIndexCommitAndPrepKernel(_IsoIndexTransformMixin):
                 lane,
                 rope_pos_row_stride,
                 rope_cos_rows,
+                q_row_stride,
                 rms_eps,
                 g_sm,
                 k_sm,
@@ -1263,6 +1276,7 @@ class IsoIndexCommitAndPrepKernel(_IsoIndexTransformMixin):
                 table_stride,
                 rope_pos_row_stride,
                 rope_cos_rows,
+                rk_row_stride,
                 rms_eps,
                 g_sm,
                 k_sm,
@@ -2052,18 +2066,23 @@ class IsoIndexHistThreshKernel:
 
 
 class IsoIndexFilterKernel:
-    def __init__(self, vec4: bool = False):
+    def __init__(self, vec4: bool = False, refine_certain: bool = False):
         self.vec4 = bool(vec4)
+        self.refine_certain = bool(refine_certain)
 
     @cute.jit
     def _classify_lu(self, packed, valid, tau_lo, tau_hi):
         is_c, is_s, L = Int32(0), Int32(0), Float32(0.0)
         if valid:
             L, U = f16x2_to_f32x2(packed)
-            if L > tau_hi:
-                is_c = Int32(1)
-            elif U >= tau_lo:
-                is_s = Int32(1)
+            if cutlass.const_expr(self.refine_certain):
+                if U >= tau_lo:
+                    is_s = Int32(1)
+            else:
+                if L > tau_hi:
+                    is_c = Int32(1)
+                elif U >= tau_lo:
+                    is_s = Int32(1)
         return is_c, is_s, L
 
     @cute.jit
@@ -2143,6 +2162,17 @@ class IsoIndexFilterKernel:
             G_b = lu_cap
 
         cta_span = Int32(1024) if cutlass.const_expr(self.vec4) else Int32(256)
+        if cutlass.const_expr(self.refine_certain):
+            if (G_b > Int32(0)) & (G_b <= Int32(BUDGET_GROUPS)) & (bid == Int32(0)):
+                cand_row = b.to(Int64) * max_cands.to(Int64)
+                g0 = tid
+                g1 = tid + Int32(256)
+                if g0 < G_b:
+                    surv_ids[cand_row + g0.to(Int64)] = g0
+                if g1 < G_b:
+                    surv_ids[cand_row + g1.to(Int64)] = g1
+                if tid == Int32(0):
+                    counters[b.to(Int64) * Int64(2) + Int64(0)] = G_b
         if (G_b > Int32(BUDGET_GROUPS)) & (bid * cta_span < G_b):
             warp = tid // Int32(32)
             lane = tid % Int32(32)
@@ -2185,11 +2215,12 @@ class IsoIndexFilterKernel:
                         lane, lane_mask, surv_cnt_addr, surv_ids, cand_scores,
                         cand_row, max_cands, False,
                     )
-                    self._compact(
-                        ((is_c0, g0, L0), (is_c1, g1, L1), (is_c2, g2, L2), (is_c3, g3, L3)),
-                        lane, lane_mask, cand_cnt_addr, cand_ids, cand_scores,
-                        cand_row, max_cands, True,
-                    )
+                    if cutlass.const_expr(not self.refine_certain):
+                        self._compact(
+                            ((is_c0, g0, L0), (is_c1, g1, L1), (is_c2, g2, L2), (is_c3, g3, L3)),
+                            lane, lane_mask, cand_cnt_addr, cand_ids, cand_scores,
+                            cand_row, max_cands, True,
+                        )
                     base_g = base_g + step
             else:
                 step = ctas_per_req * Int32(256)
@@ -2210,11 +2241,12 @@ class IsoIndexFilterKernel:
                         lane, lane_mask, surv_cnt_addr, surv_ids, cand_scores,
                         cand_row, max_cands, False,
                     )
-                    self._compact(
-                        ((is_c0, g0, L0), (is_c1, g1, L1)),
-                        lane, lane_mask, cand_cnt_addr, cand_ids, cand_scores,
-                        cand_row, max_cands, True,
-                    )
+                    if cutlass.const_expr(not self.refine_certain):
+                        self._compact(
+                            ((is_c0, g0, L0), (is_c1, g1, L1)),
+                            lane, lane_mask, cand_cnt_addr, cand_ids, cand_scores,
+                            cand_row, max_cands, True,
+                        )
                     base_g = base_g + step2
 
 
@@ -2428,9 +2460,10 @@ class IsoIndexTopK512ExpandKernel:
         B: Int32,
         max_cands: Int32,
         write_selected: Int32,
+        write_scores: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(ptrs, max_cands, write_selected).launch(
+        self.kernel(ptrs, max_cands, write_selected, write_scores).launch(
             grid=(B, 1, 1), block=(256, 1, 1), stream=stream
         )
 
@@ -2440,11 +2473,14 @@ class IsoIndexTopK512ExpandKernel:
         tid,
         count,
         cand_ids,
+        cand_scores,
         c_row,
         o_grp_row,
         sel_row,
         write_selected,
+        write_scores,
         out_group_ids,
+        out_group_scores,
         selected_positions,
         from_cands: cutlass.Constexpr[bool],
     ):
@@ -2456,6 +2492,14 @@ class IsoIndexTopK512ExpandKernel:
                 else (pos if pos < count else Int32(-1))
             )
             out_group_ids[o_grp_row + pos.to(Int64)] = gid
+            if write_scores != Int32(0):
+                sc_val = Float32(0.0)
+                if cutlass.const_expr(from_cands):
+                    if pos < count:
+                        sc_val = fmax_f32(
+                            Float32(cand_scores[c_row + pos.to(Int64)]), Float32(0.0)
+                        )
+                out_group_scores[o_grp_row + pos.to(Int64)] = sc_val
             if write_selected != Int32(0):
                 base_t = pos * Int32(GROUP_SIZE)
                 for r in cutlass.range_constexpr(4):
@@ -2464,7 +2508,7 @@ class IsoIndexTopK512ExpandKernel:
                     )
 
     @cute.kernel
-    def kernel(self, ptrs: tuple, max_cands: Int32, write_selected: Int32):
+    def kernel(self, ptrs: tuple, max_cands: Int32, write_selected: Int32, write_scores: Int32):
         (
             cand_ids,
             cand_scores,
@@ -2473,6 +2517,7 @@ class IsoIndexTopK512ExpandKernel:
             query_positions,
             sequence_lengths,
             out_group_ids,
+            out_group_scores,
             selected_positions,
         ) = ptrs
 
@@ -2500,16 +2545,35 @@ class IsoIndexTopK512ExpandKernel:
                 t_tok if t_tok < eff_toks else Int32(-1)
             )
 
-        if G_b <= Int32(BUDGET_GROUPS):
+        if (G_b <= Int32(BUDGET_GROUPS)) & (write_scores == Int32(0)):
             self._expand_short(
                 tid,
                 G_b,
                 cand_ids,
+                cand_scores,
                 Int64(0),
                 o_grp_row,
                 sel_row,
                 write_selected,
+                write_scores,
                 out_group_ids,
+                out_group_scores,
+                selected_positions,
+                False,
+            )
+        elif G_b == Int32(0):
+            self._expand_short(
+                tid,
+                Int32(0),
+                cand_ids,
+                cand_scores,
+                Int64(0),
+                o_grp_row,
+                sel_row,
+                write_selected,
+                write_scores,
+                out_group_ids,
+                out_group_scores,
                 selected_positions,
                 False,
             )
@@ -2524,11 +2588,14 @@ class IsoIndexTopK512ExpandKernel:
                     tid,
                     N,
                     cand_ids,
+                    cand_scores,
                     c_row,
                     o_grp_row,
                     sel_row,
                     write_selected,
+                    write_scores,
                     out_group_ids,
+                    out_group_scores,
                     selected_positions,
                     True,
                 )
@@ -2720,6 +2787,15 @@ class IsoIndexTopK512ExpandKernel:
                     if pos >= Int32(0):
                         gid = Int32(sh_ids[col]) if (use_smem != Int32(0)) else Int32(cand_ids[c_row + col.to(Int64)])
                         out_group_ids[o_grp_row + pos.to(Int64)] = gid
+                        if write_scores != Int32(0):
+                            sc_out = (
+                                u32_as_f32(Uint32(sh_bits[col]))
+                                if (use_smem != Int32(0))
+                                else fmax_f32(
+                                    Float32(cand_scores[c_row + col.to(Int64)]), Float32(0.0)
+                                )
+                            )
+                            out_group_scores[o_grp_row + pos.to(Int64)] = sc_out
                         if write_selected != Int32(0):
                             base_t = pos * Int32(GROUP_SIZE)
                             for r in cutlass.range_constexpr(4):
@@ -2764,7 +2840,11 @@ def compute_prefill_q_blk(
 ) -> int:
     """Choose a wave-aligned, L2-resident query slice width for prefill selection."""
     sm_cnt = _active_sms(device_idx)
-    l2_q_cap = max(1, _l2_lu_scratch_budget_entries(device_idx) // max(1, int(eff_G)))
+    # Static 1M-context plans declare eff_G = 262,144 even when runtime prompts are 8K-256K
+    # and Pass1Quad/Filter only touch lu_scratch[0..G_b). Bound the L2 sizing heuristic to
+    # 256K active groups (65,536) so static plans preserve full-wave q_blk on SM120.
+    l2_eff_G = min(max(1, int(eff_G)), 65536)
+    l2_q_cap = max(1, _l2_lu_scratch_budget_entries(device_idx) // l2_eff_G)
     q_cap = min(int(rows), int(max_q_fit), l2_q_cap)
     wave_q = max(4, ((2 * sm_cnt) // 4) * 4)
     if q_cap >= rows:
@@ -2856,7 +2936,7 @@ def _get_prep_kernel(device_idx: int, apply_norm_rope: bool):
     return _compile_cached(
         device_idx,
         "prep",
-        2,
+        3,
         (bool(apply_norm_rope),),
         lambda: IsoIndexPrepKernel(apply_norm_rope=bool(apply_norm_rope)),
         lambda st: (
@@ -2880,6 +2960,7 @@ def _get_prep_kernel(device_idx: int, apply_norm_rope: bool):
             Int32(1),
             Int64(1),
             Int64(1),
+            Int64(H_IDX * D_IDX),
             Float32(1e-6),
             st,
         ),
@@ -2898,7 +2979,7 @@ def _get_commit_prep_kernel(device_idx: int, lsb_bits: int, apply_norm_rope: boo
     return _compile_cached(
         device_idx,
         "commit_prep",
-        3,
+        4,
         (int(lsb_bits), bool(apply_norm_rope)),
         lambda: IsoIndexCommitAndPrepKernel(
             lsb_bits=int(lsb_bits), apply_norm_rope=bool(apply_norm_rope)
@@ -2946,6 +3027,8 @@ def _get_commit_prep_kernel(device_idx: int, lsb_bits: int, apply_norm_rope: boo
             Int64(2),
             Int64(1),
             Int64(1),
+            Int64(H_IDX * D_IDX),
+            Int64(D_IDX),
             Float32(1e-6),
             st,
         ),
@@ -3016,7 +3099,9 @@ def _get_hist_thresh_kernel(device_idx: int):
     )
 
 
-def _get_filter_kernel(device_idx: int, *, vec4: bool):
+def _get_filter_kernel(
+    device_idx: int, *, vec4: bool, refine_certain: bool = False
+):
     d_f32, d_i32, d_i64, d_u32 = (
         _fake_ptr(Float32),
         _fake_ptr(Int32),
@@ -3026,9 +3111,11 @@ def _get_filter_kernel(device_idx: int, *, vec4: bool):
     return _compile_cached(
         device_idx,
         "filter",
-        2,
-        (bool(vec4),),
-        lambda: IsoIndexFilterKernel(vec4=bool(vec4)),
+        3,
+        (bool(vec4), bool(refine_certain)),
+        lambda: IsoIndexFilterKernel(
+            vec4=bool(vec4), refine_certain=bool(refine_certain)
+        ),
         lambda st: (
             (d_u32, d_f32, d_i64, d_i64, d_i32, d_i32, d_i32, d_f32, d_i32),
             Int32(1),
@@ -3070,14 +3157,15 @@ def _get_topk_expand_kernel(device_idx: int):
     return _compile_cached(
         device_idx,
         "topk_expand",
-        3,
+        4,
         (),
         IsoIndexTopK512ExpandKernel,
         lambda st: (
-            (d_i32, d_f32, d_i32, d_i64, d_i64, d_i32, d_i32, d_i32),
+            (d_i32, d_f32, d_i32, d_i64, d_i64, d_i32, d_i32, d_f32, d_i32),
             Int32(1),
             Int32(64),
             Int32(1),
+            Int32(0),
             st,
         ),
     )
@@ -3098,13 +3186,15 @@ def compile_cutedsl_kernels(
         "prep": _get_prep_kernel(device_idx, apply_norm_rope),
         "pass1": _get_pass1_kernel(device_idx),
         "hist_thresh": _get_hist_thresh_kernel(device_idx),
-        "filter_decode": _get_filter_kernel(device_idx, vec4=False),
+        "filter_decode": _get_filter_kernel(device_idx, vec4=False, refine_certain=False),
+        "filter_decode_scores": _get_filter_kernel(device_idx, vec4=False, refine_certain=True),
         "refine_cs": _get_refine_kernel(device_idx, lsb_bits, cache_nc=False),
         "topk_expand": _get_topk_expand_kernel(device_idx),
     }
     if include_prefill:
         programs["pass1_quad"] = _get_pass1_quad_kernel(device_idx)
-        programs["filter_vec4"] = _get_filter_kernel(device_idx, vec4=True)
+        programs["filter_vec4"] = _get_filter_kernel(device_idx, vec4=True, refine_certain=False)
+        programs["filter_vec4_scores"] = _get_filter_kernel(device_idx, vec4=True, refine_certain=True)
         programs["refine_nc"] = _get_refine_kernel(device_idx, lsb_bits, cache_nc=True)
     if apply_norm_rope and single_token_per_request:
         programs["commit_prep"] = _get_commit_prep_kernel(device_idx, lsb_bits, True)
@@ -3150,6 +3240,36 @@ class IsoIndexWorkspaceView:
     selected_positions: torch.Tensor | None
     lut: torch.Tensor
     sub_thresh: torch.Tensor
+    max_cands_per_row: int | None = None
+    out_group_scores: torch.Tensor | None = None
+
+
+def _validate_strided_q(index_query: torch.Tensor) -> int:
+    if (
+        index_query.ndim != 3
+        or int(index_query.shape[1]) != H_IDX
+        or int(index_query.shape[2]) != D_IDX
+        or int(index_query.stride(1)) != D_IDX
+        or int(index_query.stride(2)) != 1
+        or int(index_query.stride(0)) < H_IDX * D_IDX
+    ):
+        raise ValueError(
+            "index_query must have shape [rows, 4, 128] with dense head rows"
+        )
+    return int(index_query.stride(0))
+
+
+def _validate_strided_k(raw_index_key: torch.Tensor) -> int:
+    if (
+        raw_index_key.ndim != 2
+        or int(raw_index_key.shape[1]) != D_IDX
+        or int(raw_index_key.stride(1)) != 1
+        or int(raw_index_key.stride(0)) < D_IDX
+    ):
+        raise ValueError(
+            "raw_index_key must have shape [rows, 128] with unit inner stride"
+        )
+    return int(raw_index_key.stride(0))
 
 
 def _device_index(device: torch.device) -> int:
@@ -3224,223 +3344,287 @@ def select_positions_cutedsl(
     rope_cos: torch.Tensor | None = None,
     rope_sin: torch.Tensor | None = None,
     rms_eps: float = 1e-6,
+    out_group_ids_out: torch.Tensor | None = None,
+    out_group_scores_out: torch.Tensor | None = None,
+    return_scores: bool = False,
     programs: Mapping[str, object] | None = None,
 ) -> torch.Tensor:
     """Run IsoIndex Stage 1 ([optional CommitAndPack || Prep] -> Pass1 -> HistThresh -> Filter -> Refine -> TopK512Expand)."""
     B = int(index_query.shape[0])
     write_sel = ws.selected_positions is not None
+    write_scores = bool(return_scores)
+    outg_tensor = out_group_ids_out if out_group_ids_out is not None else ws.out_group_ids
+    outs_tensor = out_group_scores_out if out_group_scores_out is not None else ws.out_group_scores
     if B <= 0:
-        return ws.selected_positions[:0] if write_sel else ws.out_group_ids[:0]
+        return ws.selected_positions[:0] if write_sel else outg_tensor[:0]
     if B > ws.max_batch:
         raise ValueError(
             f"query batch ({B}) exceeds workspace max_batch ({ws.max_batch})"
         )
-    if B * ws.max_groups > ws.max_batch_groups:
+    max_G = int(ws.max_groups)
+    max_cands = (
+        min(max_G, int(ws.max_cands_per_row))
+        if ws.max_cands_per_row is not None
+        else max_G
+    )
+    max_q_fit = min(
+        B,
+        ws.max_batch,
+        65535,
+        ws.max_batch_groups // max_G,
+        int(ws.surv_ids.numel()) // max_cands,
+        int(ws.cand_ids.numel()) // max_cands,
+        int(ws.cand_scores.numel()) // max_cands,
+    )
+    if max_q_fit <= 0:
         raise ValueError(
-            f"query batch * max_groups ({B * ws.max_groups}) exceeds workspace "
-            f"max_batch_groups ({ws.max_batch_groups})"
+            f"Workspace capacity max_batch_groups={ws.max_batch_groups} too small for max_groups={max_G}"
         )
     if write_sel and int(ws.selected_positions.shape[0]) < B:
         raise ValueError(
             f"selected_positions capacity ({ws.selected_positions.shape[0]}) < query rows ({B})"
         )
-    if int(ws.out_group_ids.shape[0]) < B:
+    if int(outg_tensor.shape[0]) < B:
         raise ValueError(
-            f"out_group_ids capacity ({ws.out_group_ids.shape[0]}) < query rows ({B})"
+            f"out_group_ids capacity ({outg_tensor.shape[0]}) < query rows ({B})"
         )
-    dev_idx = _device_index(pool.device)
+    if write_scores and (outs_tensor is None or int(outs_tensor.shape[0]) < B):
+        raise ValueError(
+            f"out_group_scores capacity ({0 if outs_tensor is None else outs_tensor.shape[0]}) < query rows ({B})"
+        )
+    q_row_stride = _validate_strided_q(index_query)
     has_commit = raw_index_key is not None
+    rk_row_stride = _validate_strided_k(raw_index_key) if has_commit else D_IDX
 
+    dev_idx = _device_index(pool.device)
     if programs is not None:
         k_p1 = programs["pass1"]
         k_th = programs["hist_thresh"]
-        k_flt = programs["filter_decode"]
+        k_flt = programs["filter_decode_scores" if write_scores else "filter_decode"]
         k_ref = programs["refine_cs"]
         k_tk = programs["topk_expand"]
     else:
         k_p1 = _get_pass1_kernel(dev_idx)
         k_th = _get_hist_thresh_kernel(dev_idx)
-        k_flt = _get_filter_kernel(dev_idx, vec4=False)
+        k_flt = _get_filter_kernel(dev_idx, vec4=False, refine_certain=write_scores)
         k_ref = _get_refine_kernel(dev_idx, pool.lsb_bits, cache_nc=False)
         k_tk = _get_topk_expand_kernel(dev_idx)
 
     sm_cnt = _active_sms(dev_idx)
-    max_G = ws.max_groups
     table_stride = int(comp_block_table.shape[1])
-    ctas_p1 = min((max_G + 63) // 64, max(1, (6 * sm_cnt) // B))
-    ctas_flt = min((max_G + 255) // 256, max(1, (6 * sm_cnt) // B))
-    ctas_ref = max(1, (8 * sm_cnt) // B)
-
-    if rope_positions is not None:
-        p_rpos = _ptr(rope_positions, Int64)
-        rope_pos_row_stride = int(rope_positions.stride(0))
-    else:
-        p_rpos = _ptr(query_positions, Int64)
-        rope_pos_row_stride = 1
     rope_cos_rows = int(rope_cos.shape[0]) if rope_cos is not None else 0
 
-    prep_ptrs = (
-        _ptr(index_query, BFloat16),
-        p_rpos,
-        _ptr(q_norm_w, Float32) if q_norm_w is not None else _fake_ptr(Float32),
-        _ptr(rope_cos, Float32) if rope_cos is not None else _fake_ptr(Float32),
-        _ptr(rope_sin, Float32) if rope_sin is not None else _fake_ptr(Float32),
-        _ptr(gauge.mu_k_nope, Float32),
-        _ptr(gauge.gq_rope, Float32),
-        _ptr(gauge.GQ_nope, Float32),
-        _ptr(gauge.rad128, Float32),
-        _ptr(ws.q_tilde, Float32),
-        _ptr(ws.q_fp8, Uint8),
-        _ptr(ws.q_meta, Float32),
-        _ptr(ws.hist_L, Int32),
-        _ptr(ws.hist_U, Int32),
-        _ptr(ws.counters, Int32),
-    )
+    p_qw = _ptr(q_norm_w, Float32) if q_norm_w is not None else _fake_ptr(Float32)
+    p_rc = _ptr(rope_cos, Float32) if rope_cos is not None else _fake_ptr(Float32)
+    p_rs = _ptr(rope_sin, Float32) if rope_sin is not None else _fake_ptr(Float32)
+    p_mu = _ptr(gauge.mu_k_nope, Float32)
+    p_gqr = _ptr(gauge.gq_rope, Float32)
+    p_gqn = _ptr(gauge.GQ_nope, Float32)
+    p_rad = _ptr(gauge.rad128, Float32)
+    p_qtilde = _ptr(ws.q_tilde, Float32)
+    p_qfp8_u8 = _ptr(ws.q_fp8, Uint8)
+    p_qfp8_u32 = _ptr(ws.q_fp8_u32, Uint32)
+    p_qmeta = _ptr(ws.q_meta, Float32)
+    p_hL = _ptr(ws.hist_L, Int32)
+    p_hU = _ptr(ws.hist_U, Int32)
+    p_cnt = _ptr(ws.counters, Int32)
+    p_msb = _ptr(pool.msb_u32, Uint32)
+    p_lsb = _ptr(pool.lsb_u32, Uint32)
+    p_s2 = _ptr(pool.scale_s2, Float16)
+    p_bt = _ptr(comp_block_table, Int32)
+    p_seql = _ptr(sequence_lengths, Int32)
+    p_lu = _ptr(ws.lu_scratch, Uint32)
+    p_thr = _ptr(ws.thresh, Float32)
+    p_surv = _ptr(ws.surv_ids, Int32)
+    p_cids = _ptr(ws.cand_ids, Int32)
+    p_csc = _ptr(ws.cand_scores, Float32)
+    p_lut = _ptr(ws.lut, Float32)
+
+    iq_base = index_query.data_ptr()
+    qp_base = query_positions.data_ptr()
+    rq_base = request_ids.data_ptr()
+    sel_base = ws.selected_positions.data_ptr() if write_sel else 0
+    outg_base = outg_tensor.data_ptr()
+    outs_base = outs_tensor.data_ptr() if write_scores else 0
+    if rope_positions is not None:
+        rp_base = rope_positions.data_ptr()
+        rope_pos_row_stride = int(rope_positions.stride(0))
+    else:
+        rp_base = qp_base
+        rope_pos_row_stride = 1
+
+    if has_commit:
+        assert (
+            raw_state_slot_ids is not None
+            and raw_k_ring is not None
+            and raw_logical_positions is not None
+            and raw_rope_positions is not None
+            and raw_interval_start_positions is not None
+            and is_prefilling is not None
+            and k_norm_w is not None
+        )
+        k_cp_prep = (
+            programs["commit_prep"]
+            if programs is not None
+            else _get_commit_prep_kernel(dev_idx, pool.lsb_bits, apply_norm_rope)
+        )
+        rk_base = raw_index_key.data_ptr()
+        ring_cap = int(raw_k_ring.shape[1])
+        cp_static_ptrs = (
+            _ptr(raw_state_slot_ids, Int64),
+            _ptr(raw_k_ring, BFloat16),
+            _ptr(raw_logical_positions, Int64),
+            _ptr(raw_rope_positions, Int64),
+            _ptr(raw_interval_start_positions, Int64),
+            _ptr(is_prefilling, Uint8),
+            p_seql,
+            p_bt,
+            _ptr(k_norm_w, Float32),
+            _ptr(gauge.gk_rope, Float32),
+            _ptr(gauge.GK_nope, Float32),
+            _ptr(ws.sub_thresh, Float32),
+            _ptr(pool.msb_u8, Uint8),
+            _ptr(pool.lsb_u8, Uint8),
+            p_s2,
+        )
+    else:
+        k_prep = (
+            programs["prep"]
+            if programs is not None
+            else _get_prep_kernel(dev_idx, apply_norm_rope)
+        )
 
     with torch.cuda.device(dev_idx):
         st = current_cuda_stream()
-        if has_commit:
-            assert (
-                raw_state_slot_ids is not None
-                and raw_k_ring is not None
-                and raw_logical_positions is not None
-                and raw_rope_positions is not None
-                and raw_interval_start_positions is not None
-                and is_prefilling is not None
-                and k_norm_w is not None
+        for qs in range(0, B, max_q_fit):
+            nb = min(max_q_fit, B - qs)
+            p_iq = make_ptr(
+                BFloat16,
+                iq_base + qs * q_row_stride * 2,
+                cutlass.AddressSpace.gmem,
+                assumed_align=2,
             )
-            k_cp_prep = (
-                programs["commit_prep"]
-                if programs is not None
-                else _get_commit_prep_kernel(dev_idx, pool.lsb_bits, apply_norm_rope)
+            p_qp = make_ptr(Int64, qp_base + qs * 8, cutlass.AddressSpace.gmem, assumed_align=8)
+            p_rp = make_ptr(
+                Int64,
+                rp_base + qs * rope_pos_row_stride * 8,
+                cutlass.AddressSpace.gmem,
+                assumed_align=8,
             )
-            cp_ptrs = (
-                _ptr(raw_index_key, BFloat16),
-                _ptr(request_ids, Int64),
-                _ptr(query_positions, Int64),
-                _ptr(raw_state_slot_ids, Int64),
-                _ptr(raw_k_ring, BFloat16),
-                _ptr(raw_logical_positions, Int64),
-                _ptr(raw_rope_positions, Int64),
-                _ptr(raw_interval_start_positions, Int64),
-                _ptr(is_prefilling, Uint8),
-                _ptr(sequence_lengths, Int32),
-                _ptr(comp_block_table, Int32),
-                _ptr(k_norm_w, Float32),
-                _ptr(gauge.gk_rope, Float32),
-                _ptr(gauge.GK_nope, Float32),
-                _ptr(ws.sub_thresh, Float32),
-                _ptr(pool.msb_u8, Uint8),
-                _ptr(pool.lsb_u8, Uint8),
-                _ptr(pool.scale_s2, Float16),
+            p_rq = make_ptr(Int64, rq_base + qs * 8, cutlass.AddressSpace.gmem, assumed_align=8)
+            p_sel = (
+                make_ptr(
+                    Int32,
+                    sel_base + qs * SELECTION_WIDTH * 4,
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+                if write_sel
+                else _fake_ptr(Int32)
             )
-            k_cp_prep(
-                prep_ptrs,
-                cp_ptrs,
-                Int32(B),
-                Int64(int(raw_k_ring.shape[1])),
+            p_outg = make_ptr(
+                Int32,
+                outg_base + qs * BUDGET_GROUPS * 4,
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            )
+            p_outs = (
+                make_ptr(
+                    Float32,
+                    outs_base + qs * BUDGET_GROUPS * 4,
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+                if write_scores
+                else _fake_ptr(Float32)
+            )
+
+            ctas_p1 = min((max_G + 63) // 64, max(1, (6 * sm_cnt) // nb))
+            ctas_flt = min((max_G + 255) // 256, max(1, (6 * sm_cnt) // nb))
+            ctas_ref = max(1, (8 * sm_cnt) // nb)
+
+            prep_ptrs = (
+                p_iq,
+                p_rp,
+                p_qw,
+                p_rc,
+                p_rs,
+                p_mu,
+                p_gqr,
+                p_gqn,
+                p_rad,
+                p_qtilde,
+                p_qfp8_u8,
+                p_qmeta,
+                p_hL,
+                p_hU,
+                p_cnt,
+            )
+            if has_commit:
+                p_rk = make_ptr(
+                    BFloat16,
+                    rk_base + qs * rk_row_stride * 2,
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=2,
+                )
+                k_cp_prep(
+                    prep_ptrs,
+                    (p_rk, p_rq, p_qp, *cp_static_ptrs),
+                    Int32(nb),
+                    Int64(ring_cap),
+                    Int64(table_stride),
+                    Int64(rope_pos_row_stride),
+                    Int64(rope_cos_rows),
+                    Int64(q_row_stride),
+                    Int64(rk_row_stride),
+                    Float32(rms_eps),
+                    st,
+                )
+            else:
+                k_prep(
+                    prep_ptrs,
+                    Int32(nb),
+                    Int64(rope_pos_row_stride),
+                    Int64(rope_cos_rows),
+                    Int64(q_row_stride),
+                    Float32(rms_eps),
+                    st,
+                )
+            k_p1(
+                (p_qfp8_u32, p_qmeta, p_msb, p_s2, p_bt, p_rq, p_qp, p_seql, p_lu, p_hL, p_hU),
+                Int32(nb),
+                Int64(max_G),
                 Int64(table_stride),
-                Int64(rope_pos_row_stride),
-                Int64(rope_cos_rows),
-                Float32(rms_eps),
+                Int32(ctas_p1),
+                Float32(z_param),
                 st,
             )
-        else:
-            k_prep = (
-                programs["prep"]
-                if programs is not None
-                else _get_prep_kernel(dev_idx, apply_norm_rope)
-            )
-            k_prep(
-                prep_ptrs,
-                Int32(B),
-                Int64(rope_pos_row_stride),
-                Int64(rope_cos_rows),
-                Float32(rms_eps),
+            k_th((p_hL, p_hU, p_thr), Int32(nb), st)
+            k_flt(
+                (p_lu, p_thr, p_rq, p_qp, p_seql, p_surv, p_cids, p_csc, p_cnt),
+                Int32(nb),
+                Int64(max_G),
+                Int32(max_cands),
+                Int32(ctas_flt),
                 st,
             )
-        k_p1(
-            (
-                _ptr(ws.q_fp8_u32, Uint32),
-                _ptr(ws.q_meta, Float32),
-                _ptr(pool.msb_u32, Uint32),
-                _ptr(pool.scale_s2, Float16),
-                _ptr(comp_block_table, Int32),
-                _ptr(request_ids, Int64),
-                _ptr(query_positions, Int64),
-                _ptr(sequence_lengths, Int32),
-                _ptr(ws.lu_scratch, Uint32),
-                _ptr(ws.hist_L, Int32),
-                _ptr(ws.hist_U, Int32),
-            ),
-            Int32(B),
-            Int64(max_G),
-            Int64(table_stride),
-            Int32(ctas_p1),
-            Float32(z_param),
-            st,
-        )
-        k_th(
-            (_ptr(ws.hist_L, Int32), _ptr(ws.hist_U, Int32), _ptr(ws.thresh, Float32)),
-            Int32(B),
-            st,
-        )
-        k_flt(
-            (
-                _ptr(ws.lu_scratch, Uint32),
-                _ptr(ws.thresh, Float32),
-                _ptr(request_ids, Int64),
-                _ptr(query_positions, Int64),
-                _ptr(sequence_lengths, Int32),
-                _ptr(ws.surv_ids, Int32),
-                _ptr(ws.cand_ids, Int32),
-                _ptr(ws.cand_scores, Float32),
-                _ptr(ws.counters, Int32),
-            ),
-            Int32(B),
-            Int64(max_G),
-            Int32(max_G),
-            Int32(ctas_flt),
-            st,
-        )
-        k_ref(
-            (
-                _ptr(ws.surv_ids, Int32),
-                _ptr(ws.counters, Int32),
-                _ptr(ws.q_tilde, Float32),
-                _ptr(ws.q_meta, Float32),
-                _ptr(ws.lut, Float32),
-                _ptr(pool.msb_u32, Uint32),
-                _ptr(pool.lsb_u32, Uint32),
-                _ptr(pool.scale_s2, Float16),
-                _ptr(comp_block_table, Int32),
-                _ptr(request_ids, Int64),
-                _ptr(ws.cand_ids, Int32),
-                _ptr(ws.cand_scores, Float32),
-            ),
-            Int32(B),
-            Int64(table_stride),
-            Int32(max_G),
-            Int32(ctas_ref),
-            st,
-        )
-        k_tk(
-            (
-                _ptr(ws.cand_ids, Int32),
-                _ptr(ws.cand_scores, Float32),
-                _ptr(ws.counters, Int32),
-                _ptr(request_ids, Int64),
-                _ptr(query_positions, Int64),
-                _ptr(sequence_lengths, Int32),
-                _ptr(ws.out_group_ids, Int32),
-                _ptr(ws.selected_positions, Int32) if write_sel else _fake_ptr(Int32),
-            ),
-            Int32(B),
-            Int32(max_G),
-            Int32(1 if write_sel else 0),
-            st,
-        )
-    return ws.selected_positions[:B] if write_sel else ws.out_group_ids[:B]
+            k_ref(
+                (p_surv, p_cnt, p_qtilde, p_qmeta, p_lut, p_msb, p_lsb, p_s2, p_bt, p_rq, p_cids, p_csc),
+                Int32(nb),
+                Int64(table_stride),
+                Int32(max_cands),
+                Int32(ctas_ref),
+                st,
+            )
+            k_tk(
+                (p_cids, p_csc, p_cnt, p_rq, p_qp, p_seql, p_outg, p_outs, p_sel),
+                Int32(nb),
+                Int32(max_cands),
+                Int32(1 if write_sel else 0),
+                Int32(1 if write_scores else 0),
+                st,
+            )
+    return ws.selected_positions[:B] if write_sel else outg_tensor[:B]
 
 
 def select_positions_prefill_cutedsl(
@@ -3454,6 +3638,8 @@ def select_positions_prefill_cutedsl(
     sequence_lengths: torch.Tensor,
     selected_positions_out: torch.Tensor | None = None,
     out_group_ids_out: torch.Tensor | None = None,
+    out_group_scores_out: torch.Tensor | None = None,
+    return_scores: bool = False,
     request_ids: torch.Tensor,
     rope_positions: torch.Tensor | None = None,
     z_param: float = 1.0,
@@ -3468,7 +3654,9 @@ def select_positions_prefill_cutedsl(
     """Chunked prefill Stage-1 selector (Pass1Quad + vec4 Filter + L1/L2-cached Refine)."""
     T_q = int(index_query.shape[0])
     write_sel = selected_positions_out is not None
+    write_scores = bool(return_scores)
     outg_tensor = out_group_ids_out if out_group_ids_out is not None else ws.out_group_ids
+    outs_tensor = out_group_scores_out if out_group_scores_out is not None else ws.out_group_scores
     if T_q <= 0:
         return selected_positions_out if write_sel else outg_tensor[:0]
     if write_sel and int(selected_positions_out.shape[0]) < T_q:
@@ -3479,27 +3667,47 @@ def select_positions_prefill_cutedsl(
         raise ValueError(
             f"out_group_ids capacity ({outg_tensor.shape[0]}) < query rows ({T_q})"
         )
+    if write_scores and (outs_tensor is None or int(outs_tensor.shape[0]) < T_q):
+        raise ValueError(
+            f"out_group_scores capacity ({0 if outs_tensor is None else outs_tensor.shape[0]}) < query rows ({T_q})"
+        )
+    q_row_stride = _validate_strided_q(index_query)
+    if q_blk is not None and int(q_blk) <= 0:
+        raise ValueError(f"q_blk must be positive, got {q_blk}")
 
     dev_idx = _device_index(pool.device)
     if programs is not None:
         k_prep = programs["prep"]
         k_p1q = programs["pass1_quad"]
         k_th = programs["hist_thresh"]
-        k_flt = programs["filter_vec4"]
+        k_flt = programs["filter_vec4_scores" if write_scores else "filter_vec4"]
         k_ref = programs["refine_nc"]
         k_tk = programs["topk_expand"]
     else:
         k_prep = _get_prep_kernel(dev_idx, apply_norm_rope)
         k_p1q = _get_pass1_quad_kernel(dev_idx)
         k_th = _get_hist_thresh_kernel(dev_idx)
-        k_flt = _get_filter_kernel(dev_idx, vec4=True)
+        k_flt = _get_filter_kernel(dev_idx, vec4=True, refine_certain=write_scores)
         k_ref = _get_refine_kernel(dev_idx, pool.lsb_bits, cache_nc=True)
         k_tk = _get_topk_expand_kernel(dev_idx)
 
     sm_cnt = _active_sms(dev_idx)
     table_stride = int(comp_block_table.shape[1])
-    eff_G = ws.max_groups
-    max_q_fit = min(T_q, ws.max_batch, 65535, ws.max_batch_groups // eff_G)
+    eff_G = int(ws.max_groups)
+    max_cands = (
+        min(eff_G, int(ws.max_cands_per_row))
+        if ws.max_cands_per_row is not None
+        else eff_G
+    )
+    max_q_fit = min(
+        T_q,
+        ws.max_batch,
+        65535,
+        ws.max_batch_groups // eff_G,
+        int(ws.surv_ids.numel()) // max_cands,
+        int(ws.cand_ids.numel()) // max_cands,
+        int(ws.cand_scores.numel()) // max_cands,
+    )
     if max_q_fit <= 0:
         raise ValueError(
             f"Workspace capacity max_batch_groups={ws.max_batch_groups} too small for eff_G={eff_G}"
@@ -3548,6 +3756,7 @@ def select_positions_prefill_cutedsl(
     rq_base = request_ids.data_ptr()
     sel_base = selected_positions_out.data_ptr() if write_sel else 0
     outg_base = outg_tensor.data_ptr()
+    outs_base = outs_tensor.data_ptr() if write_scores else 0
     advance_outg = int(outg_tensor.shape[0]) >= T_q
     if rope_positions is not None:
         rp_base = rope_positions.data_ptr()
@@ -3560,7 +3769,7 @@ def select_positions_prefill_cutedsl(
         st = current_cuda_stream()
         for qs in range(0, T_q, q_blk):
             nb = min(q_blk, T_q - qs)
-            p_iq = make_ptr(BFloat16, iq_base + qs * H_IDX * D_IDX * 2, cutlass.AddressSpace.gmem, assumed_align=2)
+            p_iq = make_ptr(BFloat16, iq_base + qs * q_row_stride * 2, cutlass.AddressSpace.gmem, assumed_align=2)
             p_qp = make_ptr(Int64, qp_base + qs * 8, cutlass.AddressSpace.gmem, assumed_align=8)
             p_rp = make_ptr(Int64, rp_base + qs * rp_row_stride * 8, cutlass.AddressSpace.gmem, assumed_align=8)
             p_rq = make_ptr(Int64, rq_base + qs * 8, cutlass.AddressSpace.gmem, assumed_align=8)
@@ -3574,6 +3783,16 @@ def select_positions_prefill_cutedsl(
                 outg_base + (qs * BUDGET_GROUPS * 4 if advance_outg else 0),
                 cutlass.AddressSpace.gmem,
                 assumed_align=4,
+            )
+            p_outs = (
+                make_ptr(
+                    Float32,
+                    outs_base + qs * BUDGET_GROUPS * 4,
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=4,
+                )
+                if write_scores
+                else _fake_ptr(Float32)
             )
 
             n_quads = (nb + 3) // 4
@@ -3602,6 +3821,7 @@ def select_positions_prefill_cutedsl(
                 Int32(nb),
                 Int64(rp_row_stride),
                 Int64(rope_cos_rows),
+                Int64(q_row_stride),
                 Float32(rms_eps),
                 st,
             )
@@ -3619,7 +3839,7 @@ def select_positions_prefill_cutedsl(
                 (p_lu, p_thr, p_rq, p_qp, p_seql, p_surv, p_cids, p_csc, p_cnt),
                 Int32(nb),
                 Int64(eff_G),
-                Int32(eff_G),
+                Int32(max_cands),
                 Int32(ctas_flt),
                 st,
             )
@@ -3627,15 +3847,16 @@ def select_positions_prefill_cutedsl(
                 (p_surv, p_cnt, p_qtilde, p_qmeta, p_lut, p_msb, p_lsb, p_s2, p_bt, p_rq, p_cids, p_csc),
                 Int32(nb),
                 Int64(table_stride),
-                Int32(eff_G),
+                Int32(max_cands),
                 Int32(ctas_ref),
                 st,
             )
             k_tk(
-                (p_cids, p_csc, p_cnt, p_rq, p_qp, p_seql, p_outg, p_sel),
+                (p_cids, p_csc, p_cnt, p_rq, p_qp, p_seql, p_outg, p_outs, p_sel),
                 Int32(nb),
-                Int32(eff_G),
+                Int32(max_cands),
                 Int32(1 if write_sel else 0),
+                Int32(1 if write_scores else 0),
                 st,
             )
     return selected_positions_out if write_sel else outg_tensor[:T_q]

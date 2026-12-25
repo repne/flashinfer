@@ -608,7 +608,7 @@ def _selected_groups_from_positions(selected_positions_row: torch.Tensor) -> tor
         (4, 1, True, torch.bfloat16),      # Hero fused decode 2+4b BF16
         (2, 1, True, torch.float8_e4m3fn), # Hero fused decode 2+2b FP8
         (4, 3, False, torch.bfloat16),     # 3-axis interleaved MRoPE multi-token
-        (2, 1, False, torch.bfloat16),     # Chunked prefill Pass1Quad (rows > 64) ragged
+        (2, 1, False, torch.bfloat16),     # Chunked prefill Pass1Quad (rows > 128) ragged
     ],
 )
 def test_decode_and_prefill_parity(
@@ -622,7 +622,7 @@ def test_decode_and_prefill_parity(
 
     is_prefill_quad = (not single_token_per_request) and position_axes == 1
     max_batch = 2
-    max_q_rows = 2 if single_token_per_request else (80 if is_prefill_quad else 8)
+    max_q_rows = 2 if single_token_per_request else (144 if is_prefill_quad else 8)
     seq_lens_hist = [2399, 2299]  # Req 0 closes group 599 on next decode token (pos=2399)!
     max_seq_len = 3072
     total_pages = sum(math.ceil(max_seq_len / PAGE_TOKENS) for _ in range(max_batch))
@@ -685,8 +685,8 @@ def test_decode_and_prefill_parity(
     if single_token_per_request:
         per_req_new = [1, 1]
     elif is_prefill_quad:
-        # 72 rows across 2 requests -> triggers Pass1Quad with mixed-request quads (same_all == 0)!
-        per_req_new = [37, 35]
+        # 136 rows across 2 requests -> triggers Pass1Quad (rows > 128) with mixed-request quads (same_all == 0)!
+        per_req_new = [69, 67]
     else:
         per_req_new = [4, 4]
     total_rows = sum(per_req_new)
@@ -885,7 +885,7 @@ def test_unmapped_pages_boundaries_padded_rows_int32_and_strided():
     torch.manual_seed(303)
 
     max_batch = 5
-    max_q_rows = 72
+    max_q_rows = 144
     max_seq_len = 2560  # 640 groups, 20 pages
     n_pages = max_batch * math.ceil(max_seq_len / PAGE_TOKENS)
 
@@ -1025,8 +1025,8 @@ def test_unmapped_pages_boundaries_padded_rows_int32_and_strided():
             _selected_groups_from_positions(binding.selected_positions[row]),
         )
 
-    # Test 2: Prefill Pass1Quad path (rows=70 > 64) with unmapped pages on req 4!
-    q_rows = 70
+    # Test 2: Prefill Pass1Quad path (rows=136 > 128) with unmapped pages on req 4!
+    q_rows = 136
     iq_q, ik_q = _strided_qk(q_rows, torch.zeros((q_rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device))
     req_q = torch.full((q_rows,), 4, dtype=torch.int32, device=device)
     req_q[-2:] = -1
@@ -2287,10 +2287,10 @@ def test_hero_strided_qk_3axis_prefill_unaligned_lu_and_all_unmapped():
             _selected_groups_from_positions(b_hero.selected_positions[r]).tolist()
         )
 
-    # 2. Non-interleaved 3-axis MRoPE in Pass1Quad prefill (rows = 72 > 64) with
+    # 2. Non-interleaved 3-axis MRoPE in Pass1Quad prefill (rows = 136 > 128) with
     # odd max_groups = 641 (max_seq_len = 2564 -> non-16B-aligned lu_stride in Filter(vec4))!
     max_seq_odd = 2564  # max_groups = 641 (odd -> exercises unaligned scalar Filter(vec4) branch)
-    rows_pref = 72
+    rows_pref = 136
     n_pages_odd = math.ceil(max_seq_odd / PAGE_TOKENS)
     caps_3ax = isoindex.Caps(
         device=device,
@@ -2580,3 +2580,126 @@ def test_zero_score_bin0_size1_strided_extract_and_stage2_over_4096_rows():
         b_xl.selected_positions[sample_idx],
     )
     torch.testing.assert_close(out_xl[sample_idx], ref_xl, atol=2.5e-2, rtol=2.5e-2)
+
+
+def test_select_groups_return_scores_and_chunked_decode():
+    """Verify exact comparable scores from select_groups(return_scores=True) across short
+    (G_b <= 512) and long (G_b > 512) sequences, plus chunked decode selector for rows <= 128."""
+    device = _require_isoindex_device()
+    torch.manual_seed(709)
+
+    max_seq_len = 4096  # 1,024 groups (32 pages)
+    n_pages = math.ceil(max_seq_len / PAGE_TOKENS)
+    # Tight score_workspace_bytes forces multi-chunk row execution inside select_positions_cutedsl
+    # even at rows = 80 <= 128.
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=3,
+        max_raw_state_slots=3,
+        max_q_rows=80,
+        max_seq_len=max_seq_len,
+        num_main_cache_pages=3 * n_pages,
+        num_compressed_cache_pages=3 * n_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=False,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+        score_workspace_bytes=16 * (max_seq_len // 4) * 16,  # 16 rows per decode chunk
+    )
+    binding, _, _ = _build_binding(caps)
+    _assign_contiguous_pages(binding, [max_seq_len, max_seq_len, max_seq_len])
+
+    # Req 0: 3,200 tokens (800 groups > 512); Req 1: 1,280 tokens (320 groups <= 512); Req 2: empty (0 groups).
+    hist_lens = [3200, 1280, 0]
+    k_seqs = []
+    rp_seqs = []
+    for L in hist_lens:
+        ks = (torch.randn((L, INDEX_HEAD_DIM), device=device) * 0.4).to(torch.bfloat16)
+        sig = (torch.randn((INDEX_HEAD_DIM,), device=device) * 2.0).to(torch.bfloat16)
+        for g in range(0, L // 4, 5):
+            ks[g * 4 : g * 4 + 4] += sig
+        k_seqs.append(ks)
+        rp_seqs.append(torch.arange(L, dtype=torch.int64, device=device)[:, None])
+    _populate_history_via_cache_only(binding, k_seqs, rp_seqs)
+
+    rows = 80
+    iq_buf = torch.randn((rows, INDEX_HEADS * INDEX_HEAD_DIM + 128), dtype=torch.bfloat16, device=device) * 0.6
+    iq = iq_buf[:, : INDEX_HEADS * INDEX_HEAD_DIM].view(rows, INDEX_HEADS, INDEX_HEAD_DIM)
+    req_ids = torch.zeros((rows,), dtype=torch.int64, device=device)
+    req_ids[30:60] = 1
+    req_ids[60:70] = 2
+    req_ids[70:] = -1
+    q_pos = torch.full((rows,), 3199, dtype=torch.int64, device=device)
+    q_pos[30:60] = 1279
+    q_pos[60:70] = 0
+    q_pos[70:] = -1
+    r_pos = q_pos.clamp_min(0)[:, None].contiguous()
+    seql = torch.tensor(hist_lens, dtype=torch.int32, device=device)
+
+    sel = isoindex.select_groups(
+        binding,
+        index_query=iq,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        return_scores=True,
+    )
+    torch.cuda.synchronize(device)
+    assert sel.scores is not None
+    assert sel.group_ids.shape == (rows, BUDGET_GROUPS)
+    assert sel.scores.shape == (rows, BUDGET_GROUPS)
+    assert bool(torch.isfinite(sel.scores).all().item())
+    # No 1e6 Certain sentinel bias may leak into comparable scores.
+    assert float(sel.scores.max().item()) < 1e5
+
+    # Long row (G_b = 800 > 512): 512 valid distinct groups with close score match vs exact BF16 reference.
+    for row in (0, 29):
+        ref_sc = _ref_group_scores(
+            q_raw=iq[row],
+            q_rope=r_pos[row],
+            k_raw_seq=k_seqs[0],
+            k_rope_seq=rp_seqs[0],
+            q_norm_w=binding.index_q_norm_weight,
+            k_norm_w=binding.index_k_norm_weight,
+            cos=binding.rope_cos,
+            sin=binding.rope_sin,
+            eps=caps.rms_norm_eps,
+            position_axes=1,
+            mrope_sections=None,
+            mrope_interleaved=False,
+        )
+        gids = sel.group_ids[row]
+        assert bool((gids >= 0).all().item())
+        assert _recall_at_k(ref_sc, gids) >= 0.90
+        torch.testing.assert_close(sel.scores[row], ref_sc[gids.long()], atol=0.35, rtol=0.08)
+
+    # Short row (G_b = 320 <= 512): all 320 groups scored and returned, padded tail == -1 / 0.0.
+    for row in (30, 59):
+        ref_sc = _ref_group_scores(
+            q_raw=iq[row],
+            q_rope=r_pos[row],
+            k_raw_seq=k_seqs[1],
+            k_rope_seq=rp_seqs[1],
+            q_norm_w=binding.index_q_norm_weight,
+            k_norm_w=binding.index_k_norm_weight,
+            cos=binding.rope_cos,
+            sin=binding.rope_sin,
+            eps=caps.rms_norm_eps,
+            position_axes=1,
+            mrope_sections=None,
+            mrope_interleaved=False,
+        )
+        gids = sel.group_ids[row]
+        valid = gids >= 0
+        assert int(valid.sum().item()) == 320
+        assert set(gids[valid].tolist()) == set(range(320))
+        torch.testing.assert_close(sel.scores[row, valid], ref_sc[gids[valid].long()], atol=0.35, rtol=0.08)
+        assert bool((sel.scores[row, ~valid] == 0.0).all().item())
+
+    # Empty and inactive rows produce all -1 group IDs and 0.0 scores.
+    for row in (60, 75):
+        assert bool((sel.group_ids[row] == -1).all().item())
+        assert bool((sel.scores[row] == 0.0).all().item())

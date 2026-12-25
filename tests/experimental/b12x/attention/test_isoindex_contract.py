@@ -17,11 +17,14 @@ from b12x.attention.isoindex._contract import (
     PAGE_SIZE_GROUPS,
     PAGE_TOKENS,
     SELECTION_WIDTH,
+    _DECODE_DIRECT_ROW_CAP,
+    _MAX_CANDS_PER_ROW_CAP,
     _MaterializedPlan,
     _canonical_abi,
     _materialize,
     _query_from_caps,
     _scratch_layout,
+    _use_decode_selector,
 )
 from b12x.attention.isoindex._gauges import (
     GAUGE_FIELDS,
@@ -165,9 +168,10 @@ def test_plan_declaration_and_scratch_layout_alignment():
 
     layout = _scratch_layout(caps)
     assert layout.max_batch_groups == 16 * (262144 // 4)
+    assert layout.max_cands_per_row == 262144 // 4
+    assert layout.max_cand_entries == layout.max_batch_groups
     assert layout.total_nbytes % 256 == 0
     assert layout.staging_q_offset is None
-    assert layout.staging_k_offset is None
     for field_name in (
         "q_tilde_offset",
         "q_fp8_offset",
@@ -187,23 +191,38 @@ def test_plan_declaration_and_scratch_layout_alignment():
         "safe_seq_offset",
         "safe_raw_slots_offset",
         "topk_group_ids_offset",
+        "topk_group_scores_offset",
         "partial_output_offset",
         "partial_lse_offset",
     ):
         assert getattr(layout, field_name) % 256 == 0, field_name
 
-    # Strided ABI allocates staging_q and (for hero decode) staging_k, properly aligned.
+    # Strided 1-axis ABI reads index_query/raw_index_key natively with zero staging scratch;
+    # 3-axis MRoPE allocates a 256B-aligned staging_q buffer for prepare_index_query.
     strided_abi = dict(_canonical_abi(caps))
-    strided_abi["index_query"] = FrozenMapping({"dtype": "bfloat16", "strides": (576, 128, 1)})
+    strided_abi["index_query"] = FrozenMapping({"dtype": "bfloat16", "strides": (640, 128, 1)})
+    strided_abi["raw_index_key"] = FrozenMapping({"dtype": "bfloat16", "strides": (640, 1)})
     strided_layout = _scratch_layout(
         caps, abi=isoindex.invocation_from_descriptors(caps, operands=strided_abi)
     )
-    assert strided_layout.staging_q_offset is not None and strided_layout.staging_q_offset % 256 == 0
-    assert strided_layout.staging_k_offset is not None and strided_layout.staging_k_offset % 256 == 0
+    assert strided_layout.staging_q_offset is None
+
+    mrope_caps = _make_caps(
+        max_batch=4,
+        max_q_rows=8,
+        max_seq_len=8192,
+        single_token_per_request=False,
+        position_axes=3,
+        mrope_sections=(11, 11, 10),
+        mrope_interleaved=True,
+    )
+    mrope_layout = _scratch_layout(mrope_caps)
+    assert mrope_layout.staging_q_offset is not None and mrope_layout.staging_q_offset % 256 == 0
 
     # Verify pairwise non-overlapping scratch regions inside total_nbytes.
     ws_rows = layout.workspace_q_rows
     bg = layout.max_batch_groups
+    ce = layout.max_cand_entries
     intervals = [
         ("q_tilde", layout.q_tilde_offset, ws_rows * 4 * 128 * 4),
         ("q_fp8", layout.q_fp8_offset, ws_rows * 4 * 128 * 1),
@@ -212,9 +231,9 @@ def test_plan_declaration_and_scratch_layout_alignment():
         ("hist_U", layout.hist_U_offset, ws_rows * 1024 * 4),
         ("lu_scratch", layout.lu_scratch_offset, bg * 4),
         ("thresh", layout.thresh_offset, ws_rows * 2 * 4),
-        ("surv_ids", layout.surv_ids_offset, bg * 4),
-        ("cand_ids", layout.cand_ids_offset, bg * 4),
-        ("cand_scores", layout.cand_scores_offset, bg * 4),
+        ("surv_ids", layout.surv_ids_offset, ce * 4),
+        ("cand_ids", layout.cand_ids_offset, ce * 4),
+        ("cand_scores", layout.cand_scores_offset, ce * 4),
         ("counters", layout.counters_offset, ws_rows * 2 * 4),
         ("pack_k", layout.pack_k_offset, layout.max_pack_groups * 128 * 2),
         ("pack_slots", layout.pack_slots_offset, layout.max_pack_groups * 4),
@@ -223,6 +242,7 @@ def test_plan_declaration_and_scratch_layout_alignment():
         ("safe_seq", layout.safe_seq_offset, (caps.max_batch + 1) * 4),
         ("safe_raw_slots", layout.safe_raw_slots_offset, (caps.max_batch + 1) * 8),
         ("topk_group_ids", layout.topk_group_ids_offset, caps.max_q_rows * BUDGET_GROUPS * 4),
+        ("topk_group_scores", layout.topk_group_scores_offset, caps.max_q_rows * BUDGET_GROUPS * 4),
         (
             "partial_output",
             layout.partial_output_offset,
@@ -249,7 +269,8 @@ def test_plan_declaration_and_scratch_layout_alignment():
     assert len(specs) == 1
     assert specs[0].nbytes == layout.total_nbytes
 
-    # Single-request prefill collapses pack_groups by 4x only when max_speculative_tokens == 0.
+    # Single-request prefill collapses pack_groups by 4x only when max_speculative_tokens == 0,
+    # and caps per-row candidate arrays at 32,768 when full 16 B/entry scratch exceeds budget.
     prefill_caps = _make_caps(
         max_batch=1,
         max_q_rows=4096,
@@ -258,7 +279,39 @@ def test_plan_declaration_and_scratch_layout_alignment():
     )
     prefill_layout = _scratch_layout(prefill_caps)
     assert prefill_layout.max_pack_groups == 1024
-    assert prefill_layout.max_batch_groups == (256 << 20) // 16
+    assert prefill_layout.max_cands_per_row == _MAX_CANDS_PER_ROW_CAP
+    expected_rows_fit = (256 << 20) // (65536 * 4 + _MAX_CANDS_PER_ROW_CAP * 12)
+    assert prefill_layout.max_batch_groups == expected_rows_fit * 65536
+    assert prefill_layout.max_cand_entries == expected_rows_fit * _MAX_CANDS_PER_ROW_CAP
+
+    # 1M-context decode/verification up to 128 rows stays on direct decode selector in 1 pass.
+    verify_1m_caps = _make_caps(
+        max_batch=16,
+        max_raw_state_slots=16,
+        max_q_rows=128,
+        max_seq_len=1048576,
+        num_main_cache_pages=8192,
+        num_compressed_cache_pages=8192,
+        single_token_per_request=False,
+    )
+    verify_1m_layout = _scratch_layout(verify_1m_caps)
+    assert _DECODE_DIRECT_ROW_CAP == 128
+    assert _use_decode_selector(verify_1m_caps, verify_1m_layout, 128) is True
+    assert _use_decode_selector(verify_1m_caps, verify_1m_layout, 129) is False
+    assert verify_1m_layout.max_batch_groups // verify_1m_caps.max_groups == 128
+    assert verify_1m_layout.max_cands_per_row == _MAX_CANDS_PER_ROW_CAP
+
+    # High z_param (> 3.0) keeps per-row candidate buffers uncapped.
+    high_z_caps = _make_caps(
+        max_batch=1,
+        max_q_rows=4096,
+        max_seq_len=262144,
+        z_param=4.0,
+        single_token_per_request=False,
+    )
+    high_z_layout = _scratch_layout(high_z_caps)
+    assert high_z_layout.max_cands_per_row == high_z_caps.max_groups
+    assert high_z_layout.max_cand_entries == high_z_layout.max_batch_groups
 
     spec_caps = _make_caps(
         max_batch=1,
@@ -767,6 +820,13 @@ def test_custom_op_fake_registrations_cpu():
             is None
         )
         assert (
+            torch.ops.b12x.isoindex_select_groups(
+                0, iq, req, pos, rpos, seql, scr, msb, lsb, s2, bt, nw, rc, rs,
+                g_mu, g_mu, g_mu, g_gq, g_gq, g_rad, lut, sub, None, None, None, True,
+            )
+            is None
+        )
+        assert (
             torch.ops.b12x.isoindex_attention(
                 0, q, req, pos, mk, mv, sc, sc, bt, sel, scr, out, None, None,
             )
@@ -910,10 +970,24 @@ def test_cutedsl_host_wrapper_capacity_guards():
             **common,
             index_query=torch.zeros((3, 4, 128), dtype=torch.bfloat16),
         )
+    tiny_ws = _cutedsl.IsoIndexWorkspaceView(
+        **{**ws.__dict__, "max_batch_groups": 32}
+    )
     with pytest.raises(ValueError, match="max_batch_groups"):
+        _cutedsl.select_positions_cutedsl(
+            **{**common, "ws": tiny_ws},
+            index_query=torch.zeros((1, 4, 128), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="out_group_ids capacity"):
         _cutedsl.select_positions_cutedsl(
             **common,
             index_query=torch.zeros((2, 4, 128), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="out_group_scores capacity"):
+        _cutedsl.select_positions_cutedsl(
+            **common,
+            index_query=torch.zeros((1, 4, 128), dtype=torch.bfloat16),
+            return_scores=True,
         )
     with pytest.raises(ValueError, match="selected_positions capacity"):
         _cutedsl.select_positions_prefill_cutedsl(
@@ -945,6 +1019,25 @@ def test_cutedsl_host_wrapper_capacity_guards():
                 "topk_expand": None,
             },
         )
+
+
+def test_compute_prefill_q_blk_1m_sm120_wave_alignment(monkeypatch):
+    pytest.importorskip("cutlass")
+    from b12x.attention.isoindex import _cutedsl
+
+    # RTX PRO 6000 Blackwell (SM120): 188 SMs, 128 MiB L2.
+    monkeypatch.setattr(_cutedsl, "_active_sms", lambda _dev: 188)
+    monkeypatch.setattr(_cutedsl, "get_l2_cache_size", lambda _dev: 128 << 20)
+
+    # 520 MiB workspace at 1M context (262,144 groups) fits 378 rows -> wave-aligned q_blk = 376.
+    max_q_fit_520m = ((32768 + 512) * 4096 * 4) // (262144 * 4 + 32768 * 12)
+    assert max_q_fit_520m == 378
+    assert _cutedsl.compute_prefill_q_blk(1024, 262144, max_q_fit_520m, 0) == 376
+    assert _cutedsl.compute_prefill_q_blk(4096, 262144, max_q_fit_520m, 0) == 376
+    # Default 256 MiB workspace fits 186 rows -> q_blk = 184 (vs 64 previously).
+    max_q_fit_256m = (256 << 20) // (262144 * 4 + 32768 * 12)
+    assert max_q_fit_256m == 186
+    assert _cutedsl.compute_prefill_q_blk(1024, 262144, max_q_fit_256m, 0) == 184
 
 
 def test_bridge_launch_support_fails_closed_on_missing_prepared_key():
@@ -1054,13 +1147,15 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
     pytest.importorskip("cutlass")
     pytest.importorskip("triton")
     context = multiprocessing.get_context("spawn")
-    # Cover SM120 decode-only (no pass1_quad), SM120 prefill 3-axis (with pass1_quad),
-    # SM121 GB10 (101376 B SMEM) decode-only, and SM121 GB10 prefill 3-axis planning.
+    # Cover SM120 decode-only (single-token and multi-row <= 128, no pass1_quad),
+    # SM120 prefill 3-axis (> 128 rows, with pass1_quad), SM121 GB10 (101376 B SMEM)
+    # decode-only, and SM121 GB10 prefill 3-axis planning.
     cases = (
         (True, 1, 4, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
-        (False, 3, 72, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
+        (False, 1, 72, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
+        (False, 3, 136, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
         (True, 1, 4, (12, 1), 48, 101376, "NVIDIA GB10", False),
-        (False, 3, 72, (12, 1), 48, 101376, "NVIDIA GB10", True),
+        (False, 3, 136, (12, 1), 48, 101376, "NVIDIA GB10", True),
     )
     for case_idx, (
         single_token,
@@ -1134,6 +1229,8 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
             "attention.isoindex.topk_expand",
         }
         assert expected_cute <= names
+        filter_count = sum(1 for _, _, n in ref if n == "attention.isoindex.filter")
+        assert filter_count == (4 if expect_prefill else 2)
         if expect_prefill:
             assert "attention.isoindex.pass1_quad" in names
         else:

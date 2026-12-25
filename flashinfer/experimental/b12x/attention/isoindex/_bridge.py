@@ -104,29 +104,6 @@ def _sanitize_isoindex_metadata_kernel(
 
 
 @register_native_triton_jit
-@triton.jit(do_not_specialize=["index_query_row_stride", "raw_key_row_stride"])
-def _stage_strided_qk_kernel(
-    index_query,
-    raw_index_key,
-    out_index_query,
-    out_raw_index_key,
-    index_query_row_stride,
-    raw_key_row_stride,
-    STAGE_KEY: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    dims = tl.arange(0, 128)
-    for head in tl.static_range(4):
-        src = row * index_query_row_stride + head * 128 + dims
-        dst = (row * 4 + head) * 128 + dims
-        tl.store(out_index_query + dst, tl.load(index_query + src))
-    if STAGE_KEY:
-        k_src = row * raw_key_row_stride + dims
-        k_dst = row * 128 + dims
-        tl.store(out_raw_index_key + k_dst, tl.load(raw_index_key + k_src))
-
-
-@register_native_triton_jit
 @triton.jit(
     do_not_specialize=[
         "rows",
@@ -408,42 +385,6 @@ def launch_sanitize_metadata(
     )
 
 
-def launch_stage_strided_qk(
-    *,
-    index_query: torch.Tensor,
-    raw_index_key: torch.Tensor | None,
-    out_index_query: torch.Tensor,
-    out_raw_index_key: torch.Tensor | None,
-    support: Mapping[str, object] | None = None,
-) -> None:
-    rows = int(index_query.shape[0])
-    stage_key = raw_index_key is not None
-    if stage_key:
-        if out_raw_index_key is None:
-            raise ValueError("out_raw_index_key is required when staging raw_index_key")
-        key_arg = raw_index_key
-        out_key_arg = out_raw_index_key
-        key_stride = int(raw_index_key.stride(0))
-    else:
-        key_arg = out_index_query
-        out_key_arg = out_index_query
-        key_stride = 128
-    _launch_support(
-        support,
-        f"stage_qk_{int(stage_key)}",
-        _stage_strided_qk_kernel,
-        (rows,),
-        index_query,
-        key_arg,
-        out_index_query,
-        out_key_arg,
-        int(index_query.stride(0)),
-        key_stride,
-        STAGE_KEY=stage_key,
-        num_warps=4,
-    )
-
-
 def launch_extract_completed_groups(
     *,
     raw_index_key: torch.Tensor,
@@ -525,5 +466,4 @@ def launch_extract_completed_groups(
 __all__ = [
     "launch_extract_completed_groups",
     "launch_sanitize_metadata",
-    "launch_stage_strided_qk",
 ]
