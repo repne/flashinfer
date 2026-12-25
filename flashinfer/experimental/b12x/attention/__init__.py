@@ -17,6 +17,8 @@
 - ``dsa_indexer``: the DSA index stage — quantize -> score -> select.
 - ``qsa``: grouped-selector sparse GQA over caller-populated, read-only main
   BF16 paged K/V.
+- ``isoindex``: bit-plane 2+4b/2+2b CuTeDSL sparse GQA indexer over 128-token
+  paged caches with calibrated Bures-Wasserstein gauges.
 - ``varlen``: contiguous batched/varlen attention (reduced-assurance tier).
 - ``mla_compress``: nonoverlapping CSA latent pooling before index-key projection.
 """
@@ -38,6 +40,7 @@ _OP_MODULES = (
     "dsa_indexer",
     "row_topk",
     "qsa",
+    "isoindex",
     "relative_decode",
     "relative_prefill",
     "varlen",

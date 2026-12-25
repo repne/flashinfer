@@ -47,6 +47,7 @@ _OPS: tuple[str, ...] = (
     "attention.row_topk",
     "attention.mla_compress",
     "attention.qsa",
+    "attention.isoindex",
     "attention.relative_decode",
     "attention.relative_prefill",
     "attention.varlen",
