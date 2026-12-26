@@ -3888,7 +3888,6 @@ class _IsoIndexTopK512Mixin:
             gid_thresh = Int32(sh_state[5]).to(Uint32)
             if tid == Int32(0):
                 sh_state[4] = Int32(0)
-                sh_state[7] = Int32(0)
             cute.arch.sync_threads()
 
             # Compact strictly-smaller tie group IDs first, then fill any remaining slots
@@ -3919,6 +3918,8 @@ class _IsoIndexTopK512Mixin:
                         if slot < need_eq:
                             sh_hist[Int32(BUDGET_GROUPS) + slot] = j
                 j_base = j_base + Int32(256)
+            if tid == Int32(0):
+                sh_state[7] = Int32(0)
             cute.arch.sync_threads()
 
             # Keep sh_state[4] strictly read-only after the barrier so every warp observes
@@ -4989,7 +4990,7 @@ def _get_topk_expand_kernel(
     return _compile_cached(
         device_idx,
         "topk_expand",
-        13,
+        14,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512ExpandKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -5012,7 +5013,7 @@ def _get_topk_pack_kernel(
     return _compile_cached(
         device_idx,
         "topk_pack",
-        6,
+        7,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512PackKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
