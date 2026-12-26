@@ -34,7 +34,6 @@ from b12x._lib.compile_plan import (
     record_program,
 )
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
-from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.atomics import (
     atomic_add_global_i32,
     atomic_add_shared_i32,
@@ -62,6 +61,7 @@ from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.l2 import get_l2_cache_size
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 
 from ._gauges import COARSE_EDGE, D_IDX, IsoIndexGauge
@@ -1668,35 +1668,36 @@ class IsoIndexMultiCommitAndPrepKernel(_IsoIndexTransformMixin):
                     if (row_c >= Int64(0)) & (row_c < B64):
                         if Int64(request_ids[row_c]) == r:
                             pos_c = Int64(query_positions[row_c])
-                            r_slot = pos_c % ring_cap
-                            ring_entry = state_slot * ring_cap + r_slot
-                            ring_kb = ring_entry * Int64(128)
-                            rk_b = row_c * rk_row_stride
-                            raw_k_ring[ring_kb + lane.to(Int64)] = BFloat16(
-                                raw_index_key[rk_b + lane.to(Int64)]
-                            )
-                            raw_k_ring[ring_kb + (lane + Int32(32)).to(Int64)] = BFloat16(
-                                raw_index_key[rk_b + (lane + Int32(32)).to(Int64)]
-                            )
-                            raw_k_ring[ring_kb + (lane + Int32(64)).to(Int64)] = BFloat16(
-                                raw_index_key[rk_b + (lane + Int32(64)).to(Int64)]
-                            )
-                            raw_k_ring[ring_kb + (lane + Int32(96)).to(Int64)] = BFloat16(
-                                raw_index_key[rk_b + (lane + Int32(96)).to(Int64)]
-                            )
-                            if lane == Int32(0):
-                                raw_logical_positions[ring_entry] = pos_c
-                                raw_rope_positions[ring_entry] = Int64(
-                                    q_rope_positions[row_c * rope_pos_row_stride]
+                            if pos_c >= Int64(0):
+                                r_slot = pos_c % ring_cap
+                                ring_entry = state_slot * ring_cap + r_slot
+                                ring_kb = ring_entry * Int64(128)
+                                rk_b = row_c * rk_row_stride
+                                raw_k_ring[ring_kb + lane.to(Int64)] = BFloat16(
+                                    raw_index_key[rk_b + lane.to(Int64)]
                                 )
-                                if s_off == Int64(0):
-                                    prefill_flag = Int32(Uint8(is_prefilling[r]))
-                                    anchor = (
-                                        Int64(sequence_lengths[r]) - Int64(1)
-                                        if prefill_flag != Int32(0)
-                                        else pos_c
+                                raw_k_ring[ring_kb + (lane + Int32(32)).to(Int64)] = BFloat16(
+                                    raw_index_key[rk_b + (lane + Int32(32)).to(Int64)]
+                                )
+                                raw_k_ring[ring_kb + (lane + Int32(64)).to(Int64)] = BFloat16(
+                                    raw_index_key[rk_b + (lane + Int32(64)).to(Int64)]
+                                )
+                                raw_k_ring[ring_kb + (lane + Int32(96)).to(Int64)] = BFloat16(
+                                    raw_index_key[rk_b + (lane + Int32(96)).to(Int64)]
+                                )
+                                if lane == Int32(0):
+                                    raw_logical_positions[ring_entry] = pos_c
+                                    raw_rope_positions[ring_entry] = Int64(
+                                        q_rope_positions[row_c * rope_pos_row_stride]
                                     )
-                                    raw_interval_start_positions[state_slot] = anchor
+                                    if s_off == Int64(0):
+                                        prefill_flag = Int32(Uint8(is_prefilling[r]))
+                                        anchor = (
+                                            Int64(sequence_lengths[r]) - Int64(1)
+                                            if prefill_flag != Int32(0)
+                                            else pos_c
+                                        )
+                                        raw_interval_start_positions[state_slot] = anchor
                     s_off = s_off + Int64(4)
 
             # Phase 2C: Pack boundary closing group if present.
@@ -1888,15 +1889,17 @@ class IsoIndexMultiCommitAndPrepKernel(_IsoIndexTransformMixin):
 @cute.jit
 def _strided_local_groups(g_global, rank, ws: cutlass.Constexpr[int]):
     """Map global eligible group count to rank-local striped-page group count."""
-    g_pos = g_global if g_global > Int32(0) else Int32(0)
-    shift = 6 if ws == 2 else 7
-    round_mask = PAGE_SIZE_GROUPS * ws - 1
-    rem = g_pos & Int32(round_mask)
-    rem_r = rem - (rank << Int32(5))
-    tail = Int32(0)
-    if rem_r > Int32(0):
-        tail = Int32(PAGE_SIZE_GROUPS) if rem_r >= Int32(PAGE_SIZE_GROUPS) else rem_r
-    return ((g_pos >> Int32(shift)) << Int32(5)) + tail
+    out = Int32(0)
+    if (g_global > Int32(0)) & (rank >= Int32(0)) & (rank < Int32(ws)):
+        shift = 6 if ws == 2 else 7
+        round_mask = PAGE_SIZE_GROUPS * ws - 1
+        rem = g_global & Int32(round_mask)
+        rem_r = rem - (rank << Int32(5))
+        tail = Int32(0)
+        if rem_r > Int32(0):
+            tail = Int32(PAGE_SIZE_GROUPS) if rem_r >= Int32(PAGE_SIZE_GROUPS) else rem_r
+        out = ((g_global >> Int32(shift)) << Int32(5)) + tail
+    return out
 
 
 class IsoIndexPass1Kernel(_IsoIndexPass1Mixin):
@@ -1970,6 +1973,8 @@ class IsoIndexPass1Kernel(_IsoIndexPass1Mixin):
         q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
         s_len = Int64(sequence_lengths[req_id])
         eff_toks = q_cnt if q_cnt < s_len else s_len
+        if eff_toks < Int64(0):
+            eff_toks = Int64(0)
         G_b = (eff_toks // Int64(GROUP_SIZE)).to(Int32)
         if cutlass.const_expr(self.page_shard_world > 1):
             G_b = _strided_local_groups(G_b, rank, self.page_shard_world)
@@ -2055,7 +2060,7 @@ class IsoIndexPass1Kernel(_IsoIndexPass1Mixin):
                 )
                 page0 = (
                     ld_global_nc_i32_guarded(bt_row_ptr + lp0 * Int64(4))
-                    if lp0 < table_stride
+                    if ((lp0 >= Int64(0)) & (lp0 < table_stride))
                     else Int32(-1)
                 )
                 g1_step = base_g + step
@@ -2066,7 +2071,7 @@ class IsoIndexPass1Kernel(_IsoIndexPass1Mixin):
                         if cutlass.const_expr(self.page_shard_world > 1)
                         else (g1_step >> Int32(5)).to(Int64)
                     )
-                    if lp1 < table_stride:
+                    if (lp1 >= Int64(0)) & (lp1 < table_stride):
                         page1 = ld_global_nc_i32_guarded(bt_row_ptr + lp1 * Int64(4))
 
                 w0_lo, w0_hi = Uint32(0), Uint32(0)
@@ -2128,7 +2133,7 @@ class IsoIndexPass1Kernel(_IsoIndexPass1Mixin):
                             if cutlass.const_expr(self.page_shard_world > 1)
                             else (next2_g >> Int32(5)).to(Int64)
                         )
-                        if lp2 < table_stride:
+                        if (lp2 >= Int64(0)) & (lp2 < table_stride):
                             page2 = ld_global_nc_i32_guarded(bt_row_ptr + lp2 * Int64(4))
 
                     partner = lane ^ Int32(1)
@@ -2337,7 +2342,10 @@ class IsoIndexPass1QuadKernel(_IsoIndexPass1Mixin):
             r = Int64(request_ids[b_idx.to(Int64)])
             qc = Int64(query_positions[b_idx.to(Int64)]) + Int64(1)
             sl = Int64(sequence_lengths[r])
-            gt = ((qc if qc < sl else sl) // Int64(GROUP_SIZE)).to(Int32)
+            eff = qc if qc < sl else sl
+            if eff < Int64(0):
+                eff = Int64(0)
+            gt = (eff // Int64(GROUP_SIZE)).to(Int32)
             if cutlass.const_expr(self.page_shard_world > 1):
                 gt = _strided_local_groups(gt, rank, self.page_shard_world)
             if gt > lu_cap:
@@ -2577,7 +2585,7 @@ class IsoIndexPass1QuadKernel(_IsoIndexPass1Mixin):
                         )
                         page0 = (
                             ld_global_nc_i32_guarded(bt_row_ptr + lp0 * Int64(4))
-                            if lp0 < table_stride
+                            if ((lp0 >= Int64(0)) & (lp0 < table_stride))
                             else Int32(-1)
                         )
                         g1_step = base_g + step
@@ -2588,7 +2596,7 @@ class IsoIndexPass1QuadKernel(_IsoIndexPass1Mixin):
                                 if cutlass.const_expr(self.page_shard_world > 1)
                                 else (g1_step >> Int32(5)).to(Int64)
                             )
-                            if lp1 < table_stride:
+                            if (lp1 >= Int64(0)) & (lp1 < table_stride):
                                 page1 = ld_global_nc_i32_guarded(bt_row_ptr + lp1 * Int64(4))
 
                         w0_lo, w0_hi = Uint32(0), Uint32(0)
@@ -2658,7 +2666,7 @@ class IsoIndexPass1QuadKernel(_IsoIndexPass1Mixin):
                                     if cutlass.const_expr(self.page_shard_world > 1)
                                     else (next2_g >> Int32(5)).to(Int64)
                                 )
-                                if lp2 < table_stride:
+                                if (lp2 >= Int64(0)) & (lp2 < table_stride):
                                     page2 = ld_global_nc_i32_guarded(bt_row_ptr + lp2 * Int64(4))
 
                             g_own = (base_g + t_row) if is_g1 == Int32(0) else (base_g + t_row + Int32(8))
@@ -2752,121 +2760,6 @@ class IsoIndexPass1QuadKernel(_IsoIndexPass1Mixin):
             if cutlass.const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
                 cute.arch.griddepcontrol_launch_dependents()
-
-
-# =============================================================================
-# Kernel 2: IsoIndexHistThreshKernel (256-thread / 8-warp single-wave v4 reverse scan)
-# =============================================================================
-
-
-class IsoIndexHistThreshKernel:
-    @cute.jit
-    def __call__(self, ptrs: tuple, B: Int32, stream: cuda.CUstream):
-        self.kernel(ptrs).launch(grid=(B, 1, 1), block=(256, 1, 1), stream=stream)
-
-    @cute.jit
-    def _emit_thresh(
-        self,
-        excl,
-        incl,
-        c1,
-        c2,
-        c3,
-        chunk_idx,
-        tid,
-        thresh_out,
-        out_idx,
-        is_upper: cutlass.Constexpr[bool],
-    ):
-        if (excl < Int32(BUDGET_GROUPS)) & (incl >= Int32(BUDGET_GROUPS)):
-            base_bin = chunk_idx * Int32(4)
-            found = base_bin
-            if (excl + c3) >= Int32(BUDGET_GROUPS):
-                found = base_bin + Int32(3)
-            elif (excl + c3 + c2) >= Int32(BUDGET_GROUPS):
-                found = base_bin + Int32(2)
-            elif (excl + c3 + c2 + c1) >= Int32(BUDGET_GROUPS):
-                found = base_bin + Int32(1)
-            thresh_out[out_idx] = (
-                hist_bin_to_f32_hi(found)
-                if cutlass.const_expr(is_upper)
-                else hist_bin_to_f32_lo(found)
-            )
-        elif (tid == Int32(255)) & (incl < Int32(BUDGET_GROUPS)):
-            thresh_out[out_idx] = (
-                hist_bin_to_f32_hi(Int32(0))
-                if cutlass.const_expr(is_upper)
-                else Float32(0.0)
-            )
-
-    @cute.kernel
-    def kernel(self, ptrs: tuple):
-        hist_L, hist_U, thresh_out = ptrs
-        b, _, _ = cute.arch.block_idx()
-        tid, _, _ = cute.arch.thread_idx()
-        warp = tid // Int32(32)
-        lane = tid % Int32(32)
-
-        chunk_idx = Int32(255) - tid
-        byte_off = (b.to(Int64) * Int64(HIST_BINS) + (chunk_idx * Int32(4)).to(Int64)) * Int64(4)
-        l0_u, l1_u, l2_u, l3_u = ld_global_v4_u32(hist_L.toint() + byte_off)
-        u0_u, u1_u, u2_u, u3_u = ld_global_v4_u32(hist_U.toint() + byte_off)
-
-        l0, l1, l2, l3 = l0_u.to(Int32), l1_u.to(Int32), l2_u.to(Int32), l3_u.to(Int32)
-        u0, u1, u2, u3 = u0_u.to(Int32), u1_u.to(Int32), u2_u.to(Int32), u3_u.to(Int32)
-        sL = l0 + l1 + l2 + l3
-        sU = u0 + u1 + u2 + u3
-
-        wpL, wpU = sL, sU
-        for sh in cutlass.range_constexpr(5):
-            d = Int32(1 << sh)
-            src = lane - d if lane >= d else Int32(0)
-            tL = cute.arch.shuffle_sync(wpL, src)
-            tU = cute.arch.shuffle_sync(wpU, src)
-            if lane >= d:
-                wpL = wpL + tL
-                wpU = wpU + tU
-
-        alloc = cutlass.memory.SmemAllocator()
-        sh_wL = alloc.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
-        sh_wU = alloc.allocate_tensor(Int32, cute.make_layout((8,)), byte_alignment=16)
-        if lane == Int32(31):
-            sh_wL[warp] = wpL
-            sh_wU[warp] = wpU
-        cute.arch.sync_threads()
-
-        wbL, wbU = Int32(0), Int32(0)
-        for w in cutlass.range_constexpr(8):
-            if Int32(w) < warp:
-                wbL = wbL + Int32(sh_wL[w])
-                wbU = wbU + Int32(sh_wU[w])
-
-        incl_L = wbL + wpL
-        self._emit_thresh(
-            incl_L - sL,
-            incl_L,
-            l1,
-            l2,
-            l3,
-            chunk_idx,
-            tid,
-            thresh_out,
-            b.to(Int64) * Int64(2) + Int64(0),
-            False,
-        )
-        incl_U = wbU + wpU
-        self._emit_thresh(
-            incl_U - sU,
-            incl_U,
-            u1,
-            u2,
-            u3,
-            chunk_idx,
-            tid,
-            thresh_out,
-            b.to(Int64) * Int64(2) + Int64(1),
-            True,
-        )
 
 
 # =============================================================================
@@ -3089,6 +2982,8 @@ class IsoIndexFilterKernel:
         q_cnt = Int64(query_positions[b.to(Int64)]) + Int64(1)
         s_len = Int64(sequence_lengths[req_id])
         eff_toks = q_cnt if q_cnt < s_len else s_len
+        if eff_toks < Int64(0):
+            eff_toks = Int64(0)
         G_b = (eff_toks // Int64(GROUP_SIZE)).to(Int32)
         if cutlass.const_expr(self.page_shard_world > 1):
             G_b = _strided_local_groups(G_b, rank, self.page_shard_world)
@@ -4157,10 +4052,11 @@ class IsoIndexTopK512ExpandKernel(_IsoIndexTopK512Mixin):
         eff_toks = (q_cnt if q_cnt < s_len else s_len).to(Int32)
         if eff_toks < Int32(0):
             eff_toks = Int32(0)
-        G_b_raw = eff_toks // Int32(GROUP_SIZE)
+        G_b_global = eff_toks // Int32(GROUP_SIZE)
+        G_b_raw = G_b_global
         if cutlass.const_expr(self.page_shard_world > 1):
             rank = Int64(shard_rank[Int64(0)]).to(Int32)
-            G_b_raw = _strided_local_groups(G_b_raw, rank, self.page_shard_world)
+            G_b_raw = _strided_local_groups(G_b_global, rank, self.page_shard_world)
         G_b = G_b_raw if G_b_raw <= max_cands else max_cands
 
         o_grp_row = b.to(Int64) * Int64(BUDGET_GROUPS)
@@ -4170,7 +4066,7 @@ class IsoIndexTopK512ExpandKernel(_IsoIndexTopK512Mixin):
             cute.arch.griddepcontrol_wait()
 
         if (write_selected != Int32(0)) & (tid < Int32(3)):
-            t_tok = G_b_raw * Int32(GROUP_SIZE) + tid
+            t_tok = G_b_global * Int32(GROUP_SIZE) + tid
             selected_positions[sel_row + Int64(BUDGET_GROUPS * GROUP_SIZE) + tid.to(Int64)] = (
                 t_tok if t_tok < eff_toks else Int32(-1)
             )
@@ -4883,7 +4779,7 @@ def _get_multi_commit_prep_kernel(
     return _compile_cached(
         device_idx,
         "multi_commit_prep",
-        2,
+        3,
         (int(lsb_bits), bool(apply_norm_rope), bool(use_pdl)),
         lambda: IsoIndexMultiCommitAndPrepKernel(
             lsb_bits=int(lsb_bits), apply_norm_rope=bool(apply_norm_rope), use_pdl=bool(use_pdl)
@@ -4955,7 +4851,7 @@ def _get_pass1_kernel(
     return _compile_cached(
         device_idx,
         "pass1",
-        9,
+        10,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexPass1Kernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -4986,7 +4882,7 @@ def _get_pass1_quad_kernel(
     return _compile_cached(
         device_idx,
         "pass1_quad",
-        12,
+        13,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexPass1QuadKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -5000,18 +4896,6 @@ def _get_pass1_quad_kernel(
             Float32(1.0),
             st,
         ),
-    )
-
-
-def _get_hist_thresh_kernel(device_idx: int):
-    d_f32, d_i32 = _fake_ptr(Float32), _fake_ptr(Int32)
-    return _compile_cached(
-        device_idx,
-        "hist_thresh",
-        1,
-        (),
-        IsoIndexHistThreshKernel,
-        lambda st: ((d_i32, d_i32, d_f32), Int32(1), st),
     )
 
 
@@ -5033,7 +4917,7 @@ def _get_filter_kernel(
     return _compile_cached(
         device_idx,
         "filter",
-        9,
+        10,
         (bool(vec4), bool(refine_certain), bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexFilterKernel(
             vec4=bool(vec4),
@@ -5100,7 +4984,7 @@ def _get_topk_expand_kernel(
     return _compile_cached(
         device_idx,
         "topk_expand",
-        11,
+        12,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512ExpandKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -5123,7 +5007,7 @@ def _get_topk_pack_kernel(
     return _compile_cached(
         device_idx,
         "topk_pack",
-        4,
+        5,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512PackKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -5153,7 +5037,9 @@ def compile_cutedsl_kernels(
 ) -> dict[str, object]:
     """Compile or plan every reachable CuTeDSL kernel required by one IsoIndex plan."""
     apply_norm_rope = int(position_axes) == 1
-    pdl = bool(use_pdl) and int(get_sm_version(device_idx)) >= 120
+    pdl = bool(use_pdl) and sm120_consumer_pdl_enabled(
+        device_idx, env_var="B12X_ISOINDEX_PDL", default=True
+    )
     psw = int(page_shard_world)
     programs: dict[str, object] = {
         "pack": _get_pack_kernel(device_idx, lsb_bits),
@@ -5410,7 +5296,9 @@ def _run_selector_loop(
             f"multi-token fused commit requires single-slice q_blk >= rows ({q_blk} < {rows})"
         )
     dev_idx = _device_index(pool.device)
-    pdl_fallback = (rows <= 128) and (int(get_sm_version(dev_idx)) >= 120)
+    pdl_fallback = (rows <= 128) and sm120_consumer_pdl_enabled(
+        dev_idx, env_var="B12X_ISOINDEX_PDL", default=True
+    )
     if programs is not None:
         k_p1 = programs["pass1_quad" if prefill else "pass1"]
         k_flt = programs["filter_vec4_scores" if (write_scores or pack_sharded) else "filter_vec4"]
@@ -5603,7 +5491,7 @@ def _run_selector_loop(
                     cutlass.AddressSpace.gmem,
                     assumed_align=4,
                 )
-                if write_scores
+                if (write_scores and outs_tensor is not None)
                 else _fake_ptr(Float32)
             )
 
@@ -5796,7 +5684,7 @@ def select_positions_cutedsl(
     page_shard_world: int = 1,
     programs: Mapping[str, object] | None = None,
 ) -> torch.Tensor:
-    """Run IsoIndex Stage 1 ([optional CommitAndPack || Prep] -> Pass1 -> HistThresh -> Filter -> Refine -> TopK512Expand)."""
+    """Run IsoIndex Stage 1 ([optional CommitAndPack || Prep] -> Pass1 -> Filter -> Refine -> TopK512)."""
     B = int(index_query.shape[0])
     pack_sharded = packed_out is not None
     write_sel = (ws.selected_positions is not None) and (not pack_sharded)

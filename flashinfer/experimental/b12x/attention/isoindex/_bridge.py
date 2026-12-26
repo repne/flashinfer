@@ -212,7 +212,13 @@ def _extract_completed_groups_kernel(
 
     if emit:
         request_start = tl.load(query_start_loc + request).to(tl.int64)
-        request_start_valid = (request_start >= 0) & (request_start < rows)
+        request_start_in_bounds = (request_start >= 0) & (request_start < rows)
+        request_start_req = tl.load(
+            request_ids + request_start,
+            mask=request_start_in_bounds,
+            other=-1,
+        ).to(tl.int64)
+        request_start_valid = request_start_in_bounds & (request_start_req == request)
         current_first = tl.load(
             query_positions + request_start,
             mask=request_start_valid,

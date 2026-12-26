@@ -764,6 +764,7 @@ def test_zero_copy_facades_on_cpu():
 def test_custom_op_fake_registrations_cpu():
     assert hasattr(torch.ops.b12x, "isoindex_run")
     assert hasattr(torch.ops.b12x, "isoindex_select_groups")
+    assert hasattr(torch.ops.b12x, "isoindex_commit_and_select_groups")
     assert hasattr(torch.ops.b12x, "isoindex_attention")
     with torch._subclasses.fake_tensor.FakeTensorMode():
         q = torch.empty((2, 16, 256), dtype=torch.bfloat16)
@@ -799,6 +800,9 @@ def test_custom_op_fake_registrations_cpu():
         sub = torch.empty((4, 15), dtype=torch.float32)
         out = torch.empty((2, 16, 256), dtype=torch.bfloat16)
         sel = torch.empty((2, SELECTION_WIDTH), dtype=torch.int32)
+        packed = torch.empty((2, BUDGET_GROUPS * 2), dtype=torch.int32)
+        out_gids = torch.empty((2, BUDGET_GROUPS), dtype=torch.int32)
+        rank_t = torch.empty((1,), dtype=torch.int64)
 
         assert (
             torch.ops.b12x.isoindex_run(
@@ -819,7 +823,26 @@ def test_custom_op_fake_registrations_cpu():
         assert (
             torch.ops.b12x.isoindex_select_groups(
                 0, iq, req, pos, rpos, seql, scr, msb, lsb, s2, bt, nw, rc, rs,
-                g_mu, g_mu, g_mu, g_gq, g_gq, g_rad, lut, sub, None, None, None, True,
+                g_mu, g_mu, g_mu, g_gq, g_gq, g_rad, lut, sub, None, None, None,
+                True, packed, rank_t, PAGE_SIZE_GROUPS, 2, None,
+            )
+            is None
+        )
+        assert (
+            torch.ops.b12x.isoindex_select_groups(
+                0, iq, req, pos, rpos, seql, scr, msb, lsb, s2, bt, nw, rc, rs,
+                g_mu, g_mu, g_mu, g_gq, g_gq, g_rad, lut, sub, None, None, None,
+                False, None, None, 0, 1, out_gids,
+            )
+            is None
+        )
+        assert (
+            torch.ops.b12x.isoindex_commit_and_select_groups(
+                0, iq, ik, req, pos, rpos, seql, bt, pos, seql, pref, scr,
+                msb, lsb, s2, bt, ring, rlog, rrope, ranc, rslot, nw, nw, rc, rs,
+                g_mu, g_mu, g_mu, g_gq, g_gq, g_rad, lut, sub,
+                None, None, None, None, None, None, None,
+                True, qsl, packed, rank_t, PAGE_SIZE_GROUPS, 2,
             )
             is None
         )
@@ -1139,6 +1162,7 @@ def _offline_isoindex_plan_worker(
     single_token_per_request: bool,
     position_axes: int,
     max_q_rows: int,
+    page_shard_world: int,
     cc: tuple[int, int],
     sm_count: int,
     smem_bytes: int,
@@ -1172,6 +1196,7 @@ def _offline_isoindex_plan_worker(
                 num_compressed_cache_pages=pages,
                 single_token_per_request=single_token_per_request,
                 position_axes=position_axes,
+                page_shard_world=page_shard_world,
                 mrope_sections=(11, 11, 10) if position_axes == 3 else None,
                 mrope_interleaved=(position_axes == 3),
             )
@@ -1201,18 +1226,23 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
     context = multiprocessing.get_context("spawn")
     # Cover SM120 decode-only (single-token, no pass1_quad), SM120 multi-token verify
     # (max_q_rows > max_batch <= 128, with pass1_quad), SM120 prefill 3-axis (> 128 rows,
-    # with pass1_quad), SM121 GB10 (101376 B SMEM) decode-only, and SM121 GB10 prefill 3-axis.
+    # with pass1_quad), SM120 page_shard_world=2, SM121 GB10 (101376 B SMEM) decode-only,
+    # SM121 GB10 prefill 3-axis, and SM121 GB10 page_shard_world=4.
     cases = (
-        (True, 1, 4, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
-        (False, 1, 72, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
-        (False, 3, 136, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
-        (True, 1, 4, (12, 1), 48, 101376, "NVIDIA GB10", False),
-        (False, 3, 136, (12, 1), 48, 101376, "NVIDIA GB10", True),
+        (True, 1, 4, 1, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
+        (False, 1, 72, 1, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
+        (False, 3, 136, 1, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
+        (True, 1, 4, 2, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
+        (True, 1, 4, 1, (12, 1), 48, 101376, "NVIDIA GB10", False),
+        (False, 3, 136, 1, (12, 1), 48, 101376, "NVIDIA GB10", True),
+        (False, 1, 72, 4, (12, 1), 48, 101376, "NVIDIA GB10", True),
     )
+    planned_refs: dict[tuple, list] = {}
     for case_idx, (
         single_token,
         axes,
         max_q_rows,
+        psw,
         cc,
         sm_count,
         smem_bytes,
@@ -1245,6 +1275,7 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
                     single_token,
                     axes,
                     max_q_rows,
+                    psw,
                     cc,
                     sm_count,
                     smem_bytes,
@@ -1268,6 +1299,7 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
         if status != "ok":
             raise AssertionError(f"offline IsoIndex compile planning failed: {result}")
         ref = next(iter(result.values()))
+        planned_refs[(single_token, axes, max_q_rows, psw, cc)] = ref
         for programs in result.values():
             assert programs == ref
         names = {name for _, _, name in ref}
@@ -1298,3 +1330,192 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
             assert "attention.isoindex.topk_pack" in names
         else:
             assert "attention.isoindex.topk_pack" not in names
+
+    # page_shard_world=2 must produce distinct compiled selector keys from page_shard_world=1.
+    assert (
+        planned_refs[(True, 1, 4, 2, (12, 0))]
+        != planned_refs[(True, 1, 4, 1, (12, 0))]
+    )
+
+
+def test_page_shard_world_contract_scratch_and_packed_out_validation():
+    from dataclasses import replace
+
+    from b12x.attention.isoindex._contract import _validate_packed_out
+
+    for psw in (1, 2, 4):
+        caps = _make_caps(max_seq_len=2048, page_shard_world=psw)
+        assert caps.max_groups == (2048 // 4) // psw
+        query = _query_from_caps(caps, FrozenMapping())
+        TUNING.validate_query(query, None)
+        layout = _scratch_layout(caps)
+        if psw == 1:
+            assert layout.prep_shard_rank_offset is None
+        else:
+            assert layout.prep_shard_rank_offset is not None
+            assert layout.prep_shard_rank_offset % 256 == 0
+            assert layout.prep_shard_rank_offset + 8 <= layout.total_nbytes
+            assert layout.prep_shard_rank_offset < layout.topk_group_ids_offset
+
+    q1 = _query_from_caps(_make_caps(max_seq_len=2048, page_shard_world=1), FrozenMapping())
+    q2 = _query_from_caps(_make_caps(max_seq_len=2048, page_shard_world=2), FrozenMapping())
+    q4 = _query_from_caps(_make_caps(max_seq_len=2048, page_shard_world=4), FrozenMapping())
+    assert TUNING.encode_query(q1) != TUNING.encode_query(q2)
+    assert TUNING.encode_query(q2) != TUNING.encode_query(q4)
+
+    for bad_psw in (0, 3, 8, -1):
+        with pytest.raises(ValueError, match="page_shard_world"):
+            _make_caps(page_shard_world=bad_psw)
+        with pytest.raises(ValueError, match="page_shard_world"):
+            TUNING.validate_query(replace(q1, page_shard_world=bad_psw), None)
+    with pytest.raises(TypeError, match="page_shard_world"):
+        _make_caps(page_shard_world=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="page_shard_world"):
+        TUNING.validate_query(replace(q1, page_shard_world=True), None)  # type: ignore[arg-type]
+
+    # Divisibility by main_page_size * page_shard_world is enforced in Caps and TUNING.
+    with pytest.raises(ValueError, match="divisible"):
+        _make_caps(max_seq_len=384, page_shard_world=2)
+    with pytest.raises(ValueError, match="divisible"):
+        _make_caps(max_seq_len=768, page_shard_world=4)
+    with pytest.raises(ValueError, match="divisible"):
+        TUNING.validate_query(replace(q2, max_seq_len=384), None)
+
+    # _validate_packed_out checks on synthetic FakeTensors (no GPU required).
+    with torch._subclasses.fake_tensor.FakeTensorMode():
+        caps1 = _make_caps(max_batch=4, max_q_rows=4, max_seq_len=2048, page_shard_world=1)
+        caps2 = _make_caps(max_batch=4, max_q_rows=4, max_seq_len=2048, page_shard_world=2)
+        caps_pf = _make_caps(
+            max_batch=2,
+            max_q_rows=136,
+            max_seq_len=2048,
+            single_token_per_request=False,
+            page_shard_world=1,
+        )
+        packed = torch.empty((4, BUDGET_GROUPS * 2), dtype=torch.int32, device="cuda:0")
+        rank_t = torch.empty((1,), dtype=torch.int64, device="cuda:0")
+
+        _validate_packed_out(
+            caps=caps2, rows=4, packed_out=None, shard_rank=rank_t,
+            shard_page_groups=0, shard_world_size=1,
+        )
+        _validate_packed_out(
+            caps=caps2, rows=4, packed_out=packed, shard_rank=rank_t,
+            shard_page_groups=PAGE_SIZE_GROUPS, shard_world_size=2,
+        )
+        with pytest.raises(ValueError, match="page_shard_world > 1 requires shard_rank"):
+            _validate_packed_out(
+                caps=caps2, rows=4, packed_out=None, shard_rank=None,
+                shard_page_groups=0, shard_world_size=1,
+            )
+        with pytest.raises(ValueError, match="shard_rank requires packed_out"):
+            _validate_packed_out(
+                caps=caps1, rows=4, packed_out=None, shard_rank=rank_t,
+                shard_page_groups=0, shard_world_size=1,
+            )
+        with pytest.raises(ValueError, match="max_q_rows"):
+            _validate_packed_out(
+                caps=caps_pf,
+                rows=4,
+                packed_out=packed,
+                shard_rank=rank_t,
+                shard_page_groups=PAGE_SIZE_GROUPS,
+                shard_world_size=2,
+            )
+        with pytest.raises(TypeError, match="must be integers"):
+            _validate_packed_out(
+                caps=caps1, rows=4, packed_out=packed, shard_rank=rank_t,
+                shard_page_groups=True, shard_world_size=2,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="int32"):
+            _validate_packed_out(
+                caps=caps1, rows=4, packed_out=packed, shard_rank=rank_t,
+                shard_page_groups=1 << 20, shard_world_size=1 << 16,
+            )
+        with pytest.raises(ValueError, match="must match"):
+            _validate_packed_out(
+                caps=caps2, rows=4, packed_out=packed, shard_rank=rank_t,
+                shard_page_groups=PAGE_SIZE_GROUPS, shard_world_size=4,
+            )
+        with pytest.raises(ValueError, match="requires shard_page_groups"):
+            _validate_packed_out(
+                caps=caps2, rows=4, packed_out=packed, shard_rank=rank_t,
+                shard_page_groups=16, shard_world_size=2,
+            )
+
+
+def test_caps_int_rms_norm_eps_and_large_max_q_rows_scratch_cap():
+    # Integer rms_norm_eps is coerced to float in Caps so plan() and TUNING agree.
+    caps_int_eps = _make_caps(rms_norm_eps=1)
+    assert type(caps_int_eps.rms_norm_eps) is float
+    assert caps_int_eps.rms_norm_eps == 1.0
+    declared = isoindex.plan(caps_int_eps)
+    TUNING.validate_query(declared.query, None)
+
+    # _scratch_layout sizes rows_fit and full_bytes against workspace_q_rows (<= 4096),
+    # never allocating dead rows > 4096 or prematurely capping max_cands_per_row.
+    large_rows_caps = _make_caps(
+        max_batch=4,
+        max_raw_state_slots=4,
+        max_q_rows=8192,
+        max_seq_len=8192,
+        num_main_cache_pages=128,
+        num_compressed_cache_pages=128,
+        single_token_per_request=False,
+    )
+    large_layout = _scratch_layout(large_rows_caps)
+    assert large_layout.workspace_q_rows == 4096
+    assert large_layout.max_batch_groups == 4096 * large_rows_caps.max_groups
+    assert large_layout.max_cands_per_row == large_rows_caps.max_groups
+
+    # At max_groups=40960 (> 32768), a budget fitting 4096 rows must stay uncapped even when max_q_rows=8192.
+    uncapped_budget = 4096 * 40960 * 16
+    budget_caps = _make_caps(
+        max_batch=4,
+        max_raw_state_slots=4,
+        max_q_rows=8192,
+        max_seq_len=163840,
+        num_main_cache_pages=1280,
+        num_compressed_cache_pages=1280,
+        score_workspace_bytes=uncapped_budget,
+        single_token_per_request=False,
+    )
+    budget_layout = _scratch_layout(budget_caps)
+    assert budget_layout.max_cands_per_row == 40960
+    assert budget_layout.max_batch_groups == 4096 * 40960
+
+
+def test_isoindex_pdl_env_toggle_and_program_cache_key(monkeypatch):
+    from b12x._lib.utils import pdl as pdl_mod
+    from b12x.attention.isoindex._contract import _isoindex_pdl_key
+
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.delenv("B12X_ISOINDEX_PDL", raising=False)
+
+    decode_payload = {"max_q_rows": 64}
+    prefill_payload = {"max_q_rows": 256}
+
+    # SM120 / SM121 default ON for decode (<= 128), OFF for prefill (> 128).
+    for sm in (120, 121):
+        monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev, _sm=sm: _sm)
+        assert _isoindex_pdl_key(decode_payload, {}, 0) == (True,)
+        assert _isoindex_pdl_key(prefill_payload, {}, 0) == (False,)
+
+    # Global kill-switch disables PDL; op-specific env var overrides global toggle.
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 120)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert _isoindex_pdl_key(decode_payload, {}, 0) == (False,)
+    assert _isoindex_pdl_key(prefill_payload, {}, 0) == (False,)
+
+    monkeypatch.setenv("B12X_ISOINDEX_PDL", "1")
+    assert _isoindex_pdl_key(decode_payload, {}, 0) == (True,)
+    assert _isoindex_pdl_key(prefill_payload, {}, 0) == (False,)
+
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setenv("B12X_ISOINDEX_PDL", "0")
+    assert _isoindex_pdl_key(decode_payload, {}, 0) == (False,)
+
+    # Pre-SM120 always disables consumer PDL even if explicitly requested.
+    monkeypatch.setenv("B12X_ISOINDEX_PDL", "1")
+    monkeypatch.setattr(pdl_mod, "get_sm_version", lambda _dev: 90)
+    assert _isoindex_pdl_key(decode_payload, {}, 0) == (False,)

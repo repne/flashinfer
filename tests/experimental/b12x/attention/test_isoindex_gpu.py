@@ -3830,3 +3830,1115 @@ def test_fused_multi_verify_sentinel_validation_packed_return_none_and_aliases()
             shard_page_groups=PAGE_SIZE_GROUPS,
             shard_world_size=2,
         )
+
+
+def _ref_strided_local_groups(g_global: int, rank: int, world: int) -> int:
+    if g_global <= 0 or rank < 0 or rank >= world:
+        return 0
+    round_groups = PAGE_SIZE_GROUPS * world
+    full_rounds = g_global // round_groups
+    rem = g_global % round_groups
+    tail = max(0, min(PAGE_SIZE_GROUPS, rem - rank * PAGE_SIZE_GROUPS))
+    return full_rounds * PAGE_SIZE_GROUPS + tail
+
+
+def _make_shared_cache_binding(
+    caps: isoindex.Caps,
+    donor: isoindex.Binding,
+    *,
+    compressed_block_table: torch.Tensor,
+    autotune: bool = False,
+    cache_dir=None,
+) -> isoindex.Binding:
+    """Prepare and bind a plan reusing ``donor``'s populated bit-plane caches and gauge."""
+    device = caps.device
+    declaration = isoindex.plan(caps)
+    resources = _resources()
+    session = resources.enter_context(
+        PreparationSession(device=device, autotune=autotune, cache_dir=cache_dir)
+    )
+    spec_box: dict[str, object] = {}
+    req = caps.cache_requirements
+    main_bt = torch.full(
+        (caps.max_batch, caps.main_table_width), -1, dtype=torch.int32, device=device
+    )
+    raw_k = torch.zeros(
+        (caps.max_raw_state_slots, req.raw_ring_capacity, INDEX_HEAD_DIM),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    raw_log = torch.full(
+        (caps.max_raw_state_slots, req.raw_ring_capacity), -1, dtype=torch.int64, device=device
+    )
+    raw_rope = torch.full(
+        (caps.max_raw_state_slots, req.raw_ring_capacity, caps.position_axes),
+        -1,
+        dtype=torch.int64,
+        device=device,
+    )
+    raw_anc = torch.full((caps.max_raw_state_slots,), -1, dtype=torch.int64, device=device)
+    raw_slots = torch.arange(caps.max_batch, dtype=torch.int64, device=device)
+    output = torch.zeros(
+        (caps.max_q_rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device
+    )
+    selected = torch.full(
+        (caps.max_q_rows, SELECTION_WIDTH), -1, dtype=torch.int32, device=device
+    )
+    shared = dict(
+        main_k_cache=donor.main_k_cache,
+        main_v_cache=donor.main_v_cache,
+        k_descale=donor.k_descale,
+        v_descale=donor.v_descale,
+        main_k_scales=donor.main_k_scales,
+        main_v_scales=donor.main_v_scales,
+        main_block_table=main_bt,
+        isoindex_msb=donor.isoindex_msb,
+        isoindex_lsb=donor.isoindex_lsb,
+        isoindex_scale=donor.isoindex_scale,
+        compressed_block_table=compressed_block_table,
+        raw_k_ring=raw_k,
+        raw_logical_positions=raw_log,
+        raw_rope_positions=raw_rope,
+        raw_interval_start_positions=raw_anc,
+        raw_state_slot_ids=raw_slots,
+        index_q_norm_weight=donor.index_q_norm_weight,
+        index_k_norm_weight=donor.index_k_norm_weight,
+        rope_cos=donor.rope_cos,
+        rope_sin=donor.rope_sin,
+        gauge=donor.gauge,
+        tables=donor.tables,
+    )
+
+    def _prepare_call(state):
+        spec = state.scratch_specs()[0]
+        spec_box["spec"] = spec
+        scr = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        b = state.bind_for_preparation(
+            scratch=scr, output=output, selected_positions=selected, **shared
+        )
+        rows = caps.max_batch
+        qsl = torch.arange(caps.max_batch + 1, dtype=torch.int32, device=device)
+        restore_tensors = (
+            b.isoindex_msb,
+            b.isoindex_lsb,
+            b.isoindex_scale,
+            b.raw_k_ring,
+            b.raw_logical_positions,
+            b.raw_rope_positions,
+            b.raw_interval_start_positions,
+            b.output,
+            b.selected_positions,
+        )
+        snaps = tuple(t.clone() for t in restore_tensors) if autotune else ()
+
+        def _restore() -> None:
+            for t, s in zip(restore_tensors, snaps, strict=True):
+                t.copy_(s)
+
+        dyn_q = torch.zeros((rows, caps.q_heads, caps.head_dim), dtype=torch.bfloat16, device=device)
+        dyn_iq = torch.zeros((rows, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device)
+        dyn_ik = torch.zeros((rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device)
+        dyn_req = torch.arange(rows, dtype=torch.int64, device=device)
+        dyn_pos = torch.zeros((rows,), dtype=torch.int64, device=device)
+        dyn_rpos = torch.zeros((rows, caps.position_axes), dtype=torch.int64, device=device)
+        dyn_seql = torch.ones((caps.max_batch,), dtype=torch.int32, device=device)
+        dyn_acc = torch.ones((caps.max_batch,), dtype=torch.int32, device=device)
+        dyn_pref = torch.zeros((caps.max_batch,), dtype=torch.bool, device=device)
+        return PreparedCall(
+            run=lambda: state.run_for_preparation(
+                b,
+                query=dyn_q,
+                index_query=dyn_iq,
+                raw_index_key=dyn_ik,
+                request_ids=dyn_req,
+                query_positions=dyn_pos,
+                rope_positions=dyn_rpos,
+                sequence_lengths=dyn_seql,
+                query_start_loc=qsl,
+                num_accepted_tokens=dyn_acc,
+                is_prefilling=dyn_pref,
+            ),
+            produce=(lambda: None) if autotune else None,
+            reset=_restore if autotune else None,
+            restore=_restore if autotune else None,
+            owners=(
+                scr,
+                b,
+                qsl,
+                snaps,
+                dyn_q,
+                dyn_iq,
+                dyn_ik,
+                dyn_req,
+                dyn_pos,
+                dyn_rpos,
+                dyn_seql,
+                dyn_acc,
+                dyn_pref,
+            ),
+        )
+
+    res = session.prepare(
+        (
+            declaration.request(
+                name="shared",
+                prepare_call=_prepare_call,
+                benchmark_call=_prepare_call if autotune else None,
+            ),
+        )
+    )
+    resources.callback(res.close)
+    scr = torch.empty(spec_box["spec"].shape, dtype=spec_box["spec"].dtype, device=device)
+    return isoindex.bind(
+        declaration, scratch=scr, output=output, selected_positions=selected, **shared
+    )
+
+
+@pytest.mark.parametrize("world", [2, 4])
+def test_page_shard_world_select_commit_autotune_and_graph_parity(world: int, tmp_path):
+    """End-to-end GPU parity for page_shard_world in (2, 4) across all ranks and entry points."""
+    device = _require_isoindex_device()
+    torch.manual_seed(2040 + world)
+
+    max_batch = 4
+    max_seq_len = 14336  # divisible by 128 * 4 = 512 -> 112 pages, 3584 groups
+    total_pages = 300
+    seq_lens = [10240, 600, 12800, 0]  # G_global = [2560, 150, 3200, 0]
+
+    # Populate shared bit-plane pool using a standard page_shard_world=1 donor binding.
+    donor_caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=max_batch,
+        max_seq_len=max_seq_len,
+        num_main_cache_pages=total_pages,
+        num_compressed_cache_pages=total_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=True,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    donor, _, _ = _build_binding(donor_caps)
+    _assign_contiguous_pages(donor, [max(s, PAGE_TOKENS) for s in seq_lens])
+    k_seqs = [
+        torch.randn((s, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+        if s > 0
+        else torch.empty((0, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device)
+        for s in seq_lens
+    ]
+    rope_seqs = [
+        torch.arange(s, dtype=torch.int64, device=device)[:, None]
+        for s in seq_lens
+    ]
+    _populate_history_sharing_caches(donor, k_seqs, rope_seqs)
+    # Punch unmapped pages in request 2 across distinct ranks (page 1 -> rank 1, page 4 -> rank 0).
+    donor.compressed_block_table[2, 1] = -1
+    donor.compressed_block_table[2, 4] = -1
+
+    # 1. Decode page_shard_world=W binding (autotune=True exercises zero-alloc prep_shard_rank).
+    sharded_caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=max_batch,
+        max_seq_len=max_seq_len,
+        num_main_cache_pages=total_pages,
+        num_compressed_cache_pages=total_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        page_shard_world=world,
+        single_token_per_request=True,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    sharded = _make_shared_cache_binding(
+        sharded_caps,
+        donor,
+        compressed_block_table=donor.compressed_block_table.clone(),
+        autotune=(world == 2),
+        cache_dir=(tmp_path / f"autotune_w{world}") if world == 2 else None,
+    )
+
+    # run() must fail closed for page_shard_world > 1, while cache_only=True is permitted.
+    dummy_q = torch.zeros((max_batch, 16, 256), dtype=torch.bfloat16, device=device)
+    iq = torch.randn((max_batch, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.5
+    ik = torch.randn((max_batch, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+    req_ids = torch.tensor([0, 1, 2, -1], dtype=torch.int64, device=device)
+    q_pos = torch.tensor([seq_lens[0] - 1, seq_lens[1] - 1, seq_lens[2] - 1, -1], dtype=torch.int64, device=device)
+    r_pos = torch.tensor([[seq_lens[0] - 1], [seq_lens[1] - 1], [seq_lens[2] - 1], [0]], dtype=torch.int64, device=device)
+    seql = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, 1, 2, 3, 3], dtype=torch.int32, device=device)
+    acc = torch.ones((max_batch,), dtype=torch.int32, device=device)
+    pref = torch.zeros((max_batch,), dtype=torch.bool, device=device)
+
+    with pytest.raises(ValueError, match="requires page_shard_world=1"):
+        isoindex.run(
+            sharded,
+            query=dummy_q,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=qsl,
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+        )
+    # cache_only=True runs without error.
+    assert (
+        isoindex.run(
+            sharded,
+            query=dummy_q,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=torch.tensor([-1, -1, -1, -1], dtype=torch.int64, device=device),
+            query_positions=torch.tensor([-1, -1, -1, -1], dtype=torch.int64, device=device),
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            query_start_loc=torch.zeros((max_batch + 1,), dtype=torch.int32, device=device),
+            num_accepted_tokens=acc,
+            is_prefilling=pref,
+            cache_only=True,
+        )
+        is None
+    )
+
+    # Build a page_shard_world=1 reference binding whose table holds only rank's striped pages.
+    ref_max_seq_len = max_seq_len // world
+    ref_caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=max_batch,
+        max_seq_len=ref_max_seq_len,
+        num_main_cache_pages=total_pages,
+        num_compressed_cache_pages=total_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        page_shard_world=1,
+        single_token_per_request=True,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    ref_bt = torch.full(
+        (max_batch, ref_caps.compressed_table_width), -1, dtype=torch.int32, device=device
+    )
+    ref_b = _make_shared_cache_binding(ref_caps, donor, compressed_block_table=ref_bt)
+
+    for rank in range(world):
+        rank_t = torch.tensor([rank], dtype=torch.int64, device=device)
+        ref_bt.copy_(donor.compressed_block_table[:, rank::world])
+        local_g = [
+            _ref_strided_local_groups(s // COMPRESS_RATIO, rank, world)
+            for s in seq_lens
+        ]
+        local_seql = torch.tensor([g * COMPRESS_RATIO for g in local_g], dtype=torch.int32, device=device)
+        local_qpos = torch.tensor(
+            [g * COMPRESS_RATIO - 1 if g > 0 else -1 for g in local_g],
+            dtype=torch.int64,
+            device=device,
+        )
+        local_req = torch.tensor(
+            [r if local_g[r] > 0 else -1 for r in range(max_batch)],
+            dtype=torch.int64,
+            device=device,
+        )
+
+        # (a) packed_out with return_scores=True and return_scores=False (tests p_outs=None path).
+        got_pack_t = torch.empty((max_batch, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+        got_pack_f = torch.empty((max_batch, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+        ref_pack = torch.empty((max_batch, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+        assert (
+            isoindex.select_groups(
+                sharded,
+                index_query=iq,
+                request_ids=req_ids,
+                query_positions=q_pos,
+                rope_positions=r_pos,
+                sequence_lengths=seql,
+                return_scores=True,
+                packed_out=got_pack_t,
+                shard_rank=rank_t,
+                shard_page_groups=PAGE_SIZE_GROUPS,
+                shard_world_size=world,
+            )
+            is None
+        )
+        assert (
+            isoindex.select_groups(
+                sharded,
+                index_query=iq,
+                request_ids=req_ids,
+                query_positions=q_pos,
+                rope_positions=r_pos,
+                sequence_lengths=seql,
+                return_scores=False,
+                packed_out=got_pack_f,
+                shard_rank=rank_t,
+                shard_page_groups=PAGE_SIZE_GROUPS,
+                shard_world_size=world,
+            )
+            is None
+        )
+        assert (
+            isoindex.select_groups(
+                ref_b,
+                index_query=iq,
+                request_ids=local_req,
+                query_positions=local_qpos,
+                rope_positions=r_pos,
+                sequence_lengths=local_seql,
+                return_scores=True,
+                packed_out=ref_pack,
+                shard_rank=rank_t,
+                shard_page_groups=PAGE_SIZE_GROUPS,
+                shard_world_size=world,
+            )
+            is None
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(got_pack_t, ref_pack), f"packed(T) mismatch world={world} rank={rank}"
+        assert torch.equal(got_pack_f, ref_pack), f"packed(F) mismatch world={world} rank={rank}"
+
+        # (b) Unpacked return_scores=True parity.
+        got_u = isoindex.select_groups(
+            sharded,
+            index_query=iq,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            return_scores=True,
+            shard_rank=rank_t,
+        )
+        assert got_u is not None and got_u.scores is not None
+        got_u_ids, got_u_sc = got_u.group_ids.clone(), got_u.scores.clone()
+        ref_u = isoindex.select_groups(
+            ref_b,
+            index_query=iq,
+            request_ids=local_req,
+            query_positions=local_qpos,
+            rope_positions=r_pos,
+            sequence_lengths=local_seql,
+            return_scores=True,
+        )
+        assert ref_u is not None and ref_u.scores is not None
+        torch.cuda.synchronize(device)
+        for row in range(max_batch):
+            got_map = {int(g): float(s) for g, s in zip(got_u_ids[row].tolist(), got_u_sc[row].tolist())}
+            ref_map = {int(g): float(s) for g, s in zip(ref_u.group_ids[row].tolist(), ref_u.scores[row].tolist())}
+            assert got_map.keys() == ref_map.keys(), f"unpacked ids mismatch w={world} r={rank} row={row}"
+            for gid in got_map:
+                assert math.isclose(got_map[gid], ref_map[gid], rel_tol=1e-6, abs_tol=1e-6)
+
+        # (c) Unpacked return_scores=False with caller-owned out_group_ids.
+        out_gids = torch.full((max_batch, BUDGET_GROUPS), -99, dtype=torch.int32, device=device)
+        got_o = isoindex.select_groups(
+            sharded,
+            index_query=iq,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            return_scores=False,
+            shard_rank=rank_t,
+            out_group_ids=out_gids,
+        )
+        assert got_o is not None and got_o.group_ids.data_ptr() == out_gids.data_ptr()
+        ref_o = isoindex.select_groups(
+            ref_b,
+            index_query=iq,
+            request_ids=local_req,
+            query_positions=local_qpos,
+            rope_positions=r_pos,
+            sequence_lengths=local_seql,
+            return_scores=False,
+        )
+        assert ref_o is not None
+        torch.cuda.synchronize(device)
+        for row in range(max_batch):
+            assert set(out_gids[row].tolist()) == set(ref_o.group_ids[row].tolist())
+
+    # 2. CUDA graph capture with rank mutated in-place between replays (verifies rank invariance).
+    if world == 2:
+        graph_rank = torch.tensor([0], dtype=torch.int64, device=device)
+        graph_packed = torch.empty((max_batch, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+        # Warmup before capture
+        isoindex.select_groups(
+            sharded,
+            index_query=iq,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            return_scores=True,
+            packed_out=graph_packed,
+            shard_rank=graph_rank,
+            shard_page_groups=PAGE_SIZE_GROUPS,
+            shard_world_size=world,
+        )
+        torch.cuda.synchronize(device)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            isoindex.select_groups(
+                sharded,
+                index_query=iq,
+                request_ids=req_ids,
+                query_positions=q_pos,
+                rope_positions=r_pos,
+                sequence_lengths=seql,
+                return_scores=True,
+                packed_out=graph_packed,
+                shard_rank=graph_rank,
+                shard_page_groups=PAGE_SIZE_GROUPS,
+                shard_world_size=world,
+            )
+        for rank in (0, 1):
+            graph_rank.fill_(rank)
+            g.replay()
+            torch.cuda.synchronize(device)
+            ref_bt.copy_(donor.compressed_block_table[:, rank::world])
+            local_g = [_ref_strided_local_groups(s // COMPRESS_RATIO, rank, world) for s in seq_lens]
+            local_seql = torch.tensor([g_ * COMPRESS_RATIO for g_ in local_g], dtype=torch.int32, device=device)
+            local_qpos = torch.tensor([g_ * COMPRESS_RATIO - 1 if g_ > 0 else -1 for g_ in local_g], dtype=torch.int64, device=device)
+            local_req = torch.tensor([r if local_g[r] > 0 else -1 for r in range(max_batch)], dtype=torch.int64, device=device)
+            ref_pack = torch.empty_like(graph_packed)
+            isoindex.select_groups(
+                ref_b,
+                index_query=iq,
+                request_ids=local_req,
+                query_positions=local_qpos,
+                rope_positions=r_pos,
+                sequence_lengths=local_seql,
+                return_scores=True,
+                packed_out=ref_pack,
+                shard_rank=torch.tensor([rank], dtype=torch.int64, device=device),
+                shard_page_groups=PAGE_SIZE_GROUPS,
+                shard_world_size=world,
+            )
+            torch.cuda.synchronize(device)
+            assert torch.equal(graph_packed, ref_pack)
+
+    # 3. Prefill Pass1Quad path (rows=136 > 128) with page_shard_world=W matches reference.
+    pf_rows = 136
+    pf_sharded_caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=pf_rows,
+        max_seq_len=max_seq_len,
+        num_main_cache_pages=total_pages,
+        num_compressed_cache_pages=total_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        page_shard_world=world,
+        single_token_per_request=False,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    pf_ref_caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=pf_rows,
+        max_seq_len=ref_max_seq_len,
+        num_main_cache_pages=total_pages,
+        num_compressed_cache_pages=total_pages,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        page_shard_world=1,
+        single_token_per_request=False,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    pf_sharded = _make_shared_cache_binding(
+        pf_sharded_caps, donor, compressed_block_table=donor.compressed_block_table.clone()
+    )
+    pf_ref_bt = torch.full(
+        (max_batch, pf_ref_caps.compressed_table_width), -1, dtype=torch.int32, device=device
+    )
+    pf_ref = _make_shared_cache_binding(pf_ref_caps, donor, compressed_block_table=pf_ref_bt)
+
+    pf_iq = torch.randn((pf_rows, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.5
+    pf_req = torch.arange(pf_rows, dtype=torch.int64, device=device) % 3  # requests 0, 1, 2
+    pf_qpos = torch.tensor(
+        [seq_lens[int(r)] - 1 for r in pf_req.tolist()], dtype=torch.int64, device=device
+    )
+    pf_rpos = pf_qpos[:, None].contiguous()
+    check_rank = world - 1
+    pf_rank_t = torch.tensor([check_rank], dtype=torch.int64, device=device)
+    pf_ref_bt.copy_(donor.compressed_block_table[:, check_rank::world])
+    local_g_pf = [_ref_strided_local_groups(s // COMPRESS_RATIO, check_rank, world) for s in seq_lens]
+    pf_local_seql = torch.tensor([g_ * COMPRESS_RATIO for g_ in local_g_pf], dtype=torch.int32, device=device)
+    pf_local_qpos = torch.tensor(
+        [local_g_pf[int(r)] * COMPRESS_RATIO - 1 for r in pf_req.tolist()],
+        dtype=torch.int64,
+        device=device,
+    )
+    pf_got = isoindex.select_groups(
+        pf_sharded,
+        index_query=pf_iq,
+        request_ids=pf_req,
+        query_positions=pf_qpos,
+        rope_positions=pf_rpos,
+        sequence_lengths=seql,
+        return_scores=True,
+        shard_rank=pf_rank_t,
+    )
+    assert pf_got is not None and pf_got.scores is not None
+    pf_got_ids, pf_got_sc = pf_got.group_ids.clone(), pf_got.scores.clone()
+    pf_expected = isoindex.select_groups(
+        pf_ref,
+        index_query=pf_iq,
+        request_ids=pf_req,
+        query_positions=pf_local_qpos,
+        rope_positions=pf_rpos,
+        sequence_lengths=pf_local_seql,
+        return_scores=True,
+    )
+    assert pf_expected is not None and pf_expected.scores is not None
+    torch.cuda.synchronize(device)
+    for row in (0, 1, 2, 67, 135):
+        got_map = {int(g): float(s) for g, s in zip(pf_got_ids[row].tolist(), pf_got_sc[row].tolist())}
+        ref_map = {int(g): float(s) for g, s in zip(pf_expected.group_ids[row].tolist(), pf_expected.scores[row].tolist())}
+        assert got_map.keys() == ref_map.keys(), f"Pass1Quad page_shard_world={world} row={row}"
+        for gid in got_map:
+            assert math.isclose(got_map[gid], ref_map[gid], rel_tol=1e-6, abs_tol=1e-6)
+
+    # 4. commit_and_select_groups (hero single-token + multi-token verify) with page_shard_world=W.
+    # Start both a fused binding and a cache_only+select_groups reference binding from identical state.
+    if world == 2:
+        for single_tok in (True, False):
+            c_rows = 2 if single_tok else 8
+            c_caps = isoindex.Caps(
+                device=device,
+                max_batch=2,
+                max_raw_state_slots=2,
+                max_q_rows=c_rows,
+                max_seq_len=8192,
+                num_main_cache_pages=160,
+                num_compressed_cache_pages=160,
+                q_heads=16,
+                kv_heads=2,
+                lsb_bits=4,
+                page_shard_world=world,
+                single_token_per_request=single_tok,
+                position_axes=1,
+                kv_dtype=torch.bfloat16,
+            )
+            b_fused, _, _ = _build_binding(c_caps)
+            b_ref, _, _ = _build_binding(c_caps)
+            _assign_contiguous_pages(b_fused, [6144, 6144])
+            b_ref.main_block_table.copy_(b_fused.main_block_table)
+            b_ref.compressed_block_table.copy_(b_fused.compressed_block_table)
+            # Align weights/gauges/tables and ingest 4607 and 4605 tokens (close groups on next tokens).
+            b_ref.index_q_norm_weight.copy_(b_fused.index_q_norm_weight)
+            b_ref.index_k_norm_weight.copy_(b_fused.index_k_norm_weight)
+            b_ref.rope_cos.copy_(b_fused.rope_cos)
+            b_ref.rope_sin.copy_(b_fused.rope_sin)
+            init_lens = [4607, 4607] if single_tok else [4606, 4605]
+            hist_k = [
+                torch.randn((ln, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.35
+                for ln in init_lens
+            ]
+            hist_r = [torch.arange(ln, dtype=torch.int64, device=device)[:, None] for ln in init_lens]
+            _populate_history_sharing_caches(b_fused, hist_k, hist_r)
+            b_ref.isoindex_msb.copy_(b_fused.isoindex_msb)
+            b_ref.isoindex_lsb.copy_(b_fused.isoindex_lsb)
+            b_ref.isoindex_scale.copy_(b_fused.isoindex_scale)
+            b_ref.raw_k_ring.copy_(b_fused.raw_k_ring)
+            b_ref.raw_logical_positions.copy_(b_fused.raw_logical_positions)
+            b_ref.raw_rope_positions.copy_(b_fused.raw_rope_positions)
+            b_ref.raw_interval_start_positions.copy_(b_fused.raw_interval_start_positions)
+
+            c_iq = torch.randn((c_rows, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+            c_ik = torch.randn((c_rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+            if single_tok:
+                c_req = torch.tensor([0, 1], dtype=torch.int64, device=device)
+                c_pos = torch.tensor([4607, 4607], dtype=torch.int64, device=device)
+                c_seql = torch.tensor([4608, 4608], dtype=torch.int32, device=device)
+                c_qsl = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
+            else:
+                c_req = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int64, device=device)
+                c_pos = torch.tensor([4606, 4607, 4608, 4609, 4605, 4606, 4607, 4608], dtype=torch.int64, device=device)
+                c_seql = torch.tensor([4610, 4609], dtype=torch.int32, device=device)
+                c_qsl = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+            c_rpos = c_pos[:, None].contiguous()
+            c_pref = torch.zeros((2,), dtype=torch.bool, device=device)
+            c_rank = torch.tensor([1], dtype=torch.int64, device=device)
+            p_fused = torch.empty((c_rows, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+            p_ref = torch.empty((c_rows, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+
+            assert (
+                isoindex.commit_and_select_groups(
+                    b_fused,
+                    index_query=c_iq,
+                    raw_index_key=c_ik,
+                    request_ids=c_req,
+                    query_positions=c_pos,
+                    rope_positions=c_rpos,
+                    sequence_lengths=c_seql,
+                    commit_compressed_block_table=b_fused.compressed_block_table,
+                    commit_query_positions=c_pos,
+                    commit_sequence_lengths=c_seql,
+                    is_prefilling=c_pref,
+                    return_scores=True,
+                    query_start_loc=None if single_tok else c_qsl,
+                    packed_out=p_fused,
+                    shard_rank=c_rank,
+                    shard_page_groups=PAGE_SIZE_GROUPS,
+                    shard_world_size=world,
+                )
+                is None
+            )
+            isoindex.run(
+                b_ref,
+                query=torch.zeros((c_rows, 16, 256), dtype=torch.bfloat16, device=device),
+                index_query=c_iq,
+                raw_index_key=c_ik,
+                request_ids=c_req,
+                query_positions=c_pos,
+                rope_positions=c_rpos,
+                sequence_lengths=c_seql,
+                query_start_loc=c_qsl,
+                num_accepted_tokens=torch.ones((2,), dtype=torch.int32, device=device),
+                is_prefilling=c_pref,
+                cache_only=True,
+            )
+            isoindex.select_groups(
+                b_ref,
+                index_query=c_iq,
+                request_ids=c_req,
+                query_positions=c_pos,
+                rope_positions=c_rpos,
+                sequence_lengths=c_seql,
+                return_scores=True,
+                packed_out=p_ref,
+                shard_rank=c_rank,
+                shard_page_groups=PAGE_SIZE_GROUPS,
+                shard_world_size=world,
+            )
+            torch.cuda.synchronize(device)
+            assert torch.equal(b_fused.raw_k_ring, b_ref.raw_k_ring)
+            assert torch.equal(b_fused.isoindex_msb, b_ref.isoindex_msb)
+            assert torch.equal(b_fused.isoindex_lsb, b_ref.isoindex_lsb)
+            assert torch.equal(b_fused.isoindex_scale, b_ref.isoindex_scale)
+            assert torch.equal(p_fused, p_ref), f"commit_and_select_groups mismatch single_tok={single_tok}"
+
+
+def test_out_group_ids_commit_meta_mismatch_and_torch_compile_fullgraph():
+    """Verify out_group_ids parity, distinct commit metadata guards, and fullgraph torch.compile."""
+    device = _require_isoindex_device()
+    torch.manual_seed(2045)
+
+    max_batch, rows = 2, 8
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=rows,
+        max_seq_len=4096,
+        num_main_cache_pages=80,
+        num_compressed_cache_pages=80,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=False,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    binding, _, _ = _build_binding(caps)
+    _assign_contiguous_pages(binding, [4096, 4096])
+    hist_k = [
+        torch.randn((2560, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4,
+        torch.randn((2560, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4,
+    ]
+    hist_r = [torch.arange(2560, dtype=torch.int64, device=device)[:, None] for _ in range(2)]
+    _populate_history_via_cache_only(binding, hist_k, hist_r)
+
+    iq = torch.randn((rows, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+    ik = torch.randn((rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+    req_ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int64, device=device)
+    q_pos = torch.tensor([2560, 2561, 2562, 2563, 2560, 2561, 2562, 2563], dtype=torch.int64, device=device)
+    r_pos = q_pos[:, None].contiguous()
+    seql = torch.tensor([2564, 2564], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    pref = torch.zeros((max_batch,), dtype=torch.bool, device=device)
+    rank_t = torch.tensor([0], dtype=torch.int64, device=device)
+
+    # 1. out_group_ids parity vs scratch LocalSelection + mutual exclusion with packed_out.
+    eager_scratch = isoindex.select_groups(
+        binding,
+        index_query=iq,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        return_scores=True,
+    )
+    assert eager_scratch is not None and eager_scratch.scores is not None
+    ref_ids, ref_sc = eager_scratch.group_ids.clone(), eager_scratch.scores.clone()
+
+    caller_gids = torch.full((rows, BUDGET_GROUPS), -7, dtype=torch.int32, device=device)
+    eager_caller = isoindex.select_groups(
+        binding,
+        index_query=iq,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        return_scores=True,
+        out_group_ids=caller_gids,
+    )
+    assert eager_caller is not None and eager_caller.scores is not None
+    assert eager_caller.group_ids.data_ptr() == caller_gids.data_ptr()
+    torch.cuda.synchronize(device)
+    for row in range(rows):
+        assert set(caller_gids[row].tolist()) == set(ref_ids[row].tolist())
+    assert torch.allclose(
+        torch.sort(eager_caller.scores, dim=-1).values,
+        torch.sort(ref_sc, dim=-1).values,
+    )
+
+    packed_buf = torch.empty((rows, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        isoindex.select_groups(
+            binding,
+            index_query=iq,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            packed_out=packed_buf,
+            shard_rank=rank_t,
+            shard_page_groups=PAGE_SIZE_GROUPS,
+            shard_world_size=2,
+            out_group_ids=caller_gids,
+        )
+
+    # 2. commit_and_select_groups with distinct commit metadata fails closed without sentinel overrides,
+    #    and succeeds when sentinel overrides are provided.
+    with pytest.raises(ValueError, match="sentinel overrides"):
+        isoindex.commit_and_select_groups(
+            binding,
+            index_query=iq,
+            raw_index_key=ik,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            commit_compressed_block_table=binding.compressed_block_table,
+            commit_query_positions=q_pos.clone(),
+            commit_sequence_lengths=seql.clone(),
+            is_prefilling=pref,
+            query_start_loc=qsl,
+        )
+
+    iso_req = req_ids.clone()
+    iso_pos = q_pos.clone()
+    iso_seq = torch.cat([seql, torch.zeros((1,), dtype=torch.int32, device=device)])
+    iso_raw = torch.cat([binding.raw_state_slot_ids, torch.full((1,), -1, dtype=torch.int64, device=device)])
+    sel_override = isoindex.commit_and_select_groups(
+        binding,
+        index_query=iq,
+        raw_index_key=ik,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        commit_compressed_block_table=binding.compressed_block_table,
+        commit_query_positions=q_pos.clone(),
+        commit_sequence_lengths=seql.clone(),
+        is_prefilling=pref,
+        iso_request_ids=iso_req,
+        iso_query_positions=iso_pos,
+        iso_sequence_lengths=iso_seq,
+        commit_iso_request_ids=iso_req,
+        commit_iso_query_positions=iso_pos,
+        commit_iso_sequence_lengths=iso_seq,
+        commit_iso_raw_state_slot_ids=iso_raw,
+        return_scores=True,
+        query_start_loc=qsl,
+    )
+    assert sel_override is not None and sel_override.scores is not None
+    override_ids = sel_override.group_ids.clone()
+
+    # 3. torch.compile(fullgraph=True) for select_groups (out_group_ids & packed_out) and commit_and_select_groups.
+    @torch.compile(fullgraph=True)
+    def _compiled_select_out_gids(q_in, out_g):
+        isoindex.select_groups(
+            binding,
+            index_query=q_in,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            return_scores=False,
+            out_group_ids=out_g,
+        )
+        return out_g
+
+    @torch.compile(fullgraph=True)
+    def _compiled_select_packed(q_in, p_out):
+        isoindex.select_groups(
+            binding,
+            index_query=q_in,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            return_scores=False,
+            packed_out=p_out,
+            shard_rank=rank_t,
+            shard_page_groups=PAGE_SIZE_GROUPS,
+            shard_world_size=2,
+        )
+        return p_out
+
+    @torch.compile(fullgraph=True)
+    def _compiled_commit_select_unpacked(q_in, k_in):
+        sel = isoindex.commit_and_select_groups(
+            binding,
+            index_query=q_in,
+            raw_index_key=k_in,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            commit_compressed_block_table=binding.compressed_block_table,
+            commit_query_positions=q_pos,
+            commit_sequence_lengths=seql,
+            is_prefilling=pref,
+            return_scores=True,
+            query_start_loc=qsl,
+        )
+        assert sel is not None and sel.scores is not None
+        return sel.group_ids.clone(), sel.scores.clone()
+
+    @torch.compile(fullgraph=True)
+    def _compiled_commit_select_packed(q_in, k_in, p_out):
+        isoindex.commit_and_select_groups(
+            binding,
+            index_query=q_in,
+            raw_index_key=k_in,
+            request_ids=req_ids,
+            query_positions=q_pos,
+            rope_positions=r_pos,
+            sequence_lengths=seql,
+            commit_compressed_block_table=binding.compressed_block_table,
+            commit_query_positions=q_pos,
+            commit_sequence_lengths=seql,
+            is_prefilling=pref,
+            return_scores=False,
+            query_start_loc=qsl,
+            packed_out=p_out,
+            shard_rank=rank_t,
+            shard_page_groups=PAGE_SIZE_GROUPS,
+            shard_world_size=2,
+        )
+        return p_out
+
+    cg_out = torch.empty((rows, BUDGET_GROUPS), dtype=torch.int32, device=device)
+    _compiled_select_out_gids(iq, cg_out)
+    ref_noscore = isoindex.select_groups(
+        binding,
+        index_query=iq,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        return_scores=False,
+    )
+    assert ref_noscore is not None
+    ref_noscore_ids = ref_noscore.group_ids.clone()
+    cp_out = torch.empty((rows, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+    _compiled_select_packed(iq, cp_out)
+    ref_packed = torch.empty_like(cp_out)
+    isoindex.select_groups(
+        binding,
+        index_query=iq,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        return_scores=True,
+        packed_out=ref_packed,
+        shard_rank=rank_t,
+        shard_page_groups=PAGE_SIZE_GROUPS,
+        shard_world_size=2,
+    )
+    cc_ids, cc_sc = _compiled_commit_select_unpacked(iq, ik)
+    ccp_out = torch.empty((rows, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+    _compiled_commit_select_packed(iq, ik, ccp_out)
+    torch.cuda.synchronize(device)
+
+    for row in range(rows):
+        assert set(cg_out[row].tolist()) == set(ref_noscore_ids[row].tolist())
+        assert set(cc_ids[row].tolist()) == set(override_ids[row].tolist())
+    assert torch.isfinite(cc_sc).all()
+    assert torch.equal(cp_out, ref_packed)
+    assert torch.equal(ccp_out, ref_packed)
+
+
+def test_multi_commit_negative_pos_guard_and_pdl_kill_switch_gpu(monkeypatch):
+    """Verify MultiCommit Phase 2B negative-position guard and B12X_SM120_CONSUMER_PDL=0 parity."""
+    device = _require_isoindex_device()
+    from b12x.attention.isoindex._contract import _query_from_caps, compile_isoindex
+    from b12x.attention.isoindex._tuning import TUNING
+    from b12x.preparation import FrozenMapping
+
+    torch.manual_seed(2046)
+
+    # 1. Negative query_position on a row whose request_id == r must not write OOB into raw_k_ring.
+    max_batch, rows = 2, 4
+    caps = isoindex.Caps(
+        device=device,
+        max_batch=max_batch,
+        max_raw_state_slots=max_batch,
+        max_q_rows=rows,
+        max_seq_len=1024,
+        num_main_cache_pages=16,
+        num_compressed_cache_pages=16,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=False,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    binding, _, _ = _build_binding(caps)
+    _assign_contiguous_pages(binding, [512, 512])
+    binding.raw_k_ring.fill_(3.0)
+    binding.raw_logical_positions.fill_(-99)
+    binding.raw_rope_positions.fill_(-99)
+
+    iq = torch.randn((rows, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.3
+    ik = torch.ones((rows, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 2.0
+    req_ids = torch.tensor([0, 0, 1, 1], dtype=torch.int64, device=device)
+    # Row 3 has request_id=1 and negative commit_iso_query_positions=-5 (tests Phase 2B pos_c >= 0 guard).
+    q_pos = torch.tensor([4, 5, 8, 9], dtype=torch.int64, device=device)
+    bad_commit_pos = torch.tensor([4, 5, 8, -5], dtype=torch.int64, device=device)
+    r_pos = torch.tensor([[4], [5], [8], [9]], dtype=torch.int64, device=device)
+    seql = torch.tensor([6, 10], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    pref = torch.zeros((max_batch,), dtype=torch.bool, device=device)
+    iso_seq = torch.tensor([6, 10, 0], dtype=torch.int32, device=device)
+    iso_raw = torch.tensor([0, 1, -1], dtype=torch.int64, device=device)
+
+    isoindex.commit_and_select_groups(
+        binding,
+        index_query=iq,
+        raw_index_key=ik,
+        request_ids=req_ids,
+        query_positions=q_pos,
+        rope_positions=r_pos,
+        sequence_lengths=seql,
+        commit_compressed_block_table=binding.compressed_block_table,
+        commit_query_positions=q_pos,
+        commit_sequence_lengths=seql,
+        is_prefilling=pref,
+        iso_request_ids=req_ids,
+        iso_query_positions=q_pos,
+        iso_sequence_lengths=iso_seq,
+        commit_iso_request_ids=req_ids,
+        commit_iso_query_positions=bad_commit_pos,
+        commit_iso_sequence_lengths=iso_seq,
+        commit_iso_raw_state_slot_ids=iso_raw,
+        query_start_loc=qsl,
+    )
+    torch.cuda.synchronize(device)
+    # Valid rows (req 0 pos 4,5 -> slots 0,1; req 1 pos 8 -> slot 0) committed; untouched slots keep sentinel.
+    assert binding.raw_logical_positions[0, 0].item() == 4
+    assert binding.raw_logical_positions[0, 1].item() == 5
+    assert binding.raw_logical_positions[1, 0].item() == 8
+    assert binding.raw_logical_positions[1, 1].item() == -99
+    assert binding.raw_logical_positions[1, 2].item() == -99
+    assert binding.raw_logical_positions[1, 3].item() == -99
+
+    # 2. B12X_SM120_CONSUMER_PDL=0 compiles distinct non-PDL programs and matches default PDL=ON parity.
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.delenv("B12X_ISOINDEX_PDL", raising=False)
+    pdl_caps = isoindex.Caps(
+        device=device,
+        max_batch=2,
+        max_raw_state_slots=2,
+        max_q_rows=2,
+        max_seq_len=4096,
+        num_main_cache_pages=64,
+        num_compressed_cache_pages=64,
+        q_heads=16,
+        kv_heads=2,
+        lsb_bits=4,
+        single_token_per_request=True,
+        position_axes=1,
+        kv_dtype=torch.bfloat16,
+    )
+    query_payload = _query_from_caps(pdl_caps, FrozenMapping()).program_payload()
+    cfg_payload = TUNING.encode_config(TUNING.default_config(_query_from_caps(pdl_caps, FrozenMapping()), None))
+    ordinal = int(device.index if device.index is not None else torch.cuda.current_device())
+
+    b_pdl_on, _, _ = _build_binding(pdl_caps)
+    prog_on = compile_isoindex(query_payload, cfg_payload, ordinal)
+
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    b_pdl_off = _make_shared_cache_binding(
+        pdl_caps, b_pdl_on, compressed_block_table=b_pdl_on.compressed_block_table.clone()
+    )
+    prog_off = compile_isoindex(query_payload, cfg_payload, ordinal)
+    assert prog_off is not prog_on
+    assert prog_off.cutedsl["pass1"] is not prog_on.cutedsl["pass1"]
+    assert prog_off.cutedsl["topk_expand"] is not prog_on.cutedsl["topk_expand"]
+
+    _assign_contiguous_pages(b_pdl_on, [3072, 3072])
+    b_pdl_off.compressed_block_table.copy_(b_pdl_on.compressed_block_table)
+    hist_k = [
+        torch.randn((3072, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+        for _ in range(2)
+    ]
+    hist_r = [torch.arange(3072, dtype=torch.int64, device=device)[:, None] for _ in range(2)]
+    _populate_history_sharing_caches(b_pdl_on, hist_k, hist_r)
+
+    test_iq = torch.randn((2, INDEX_HEADS, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device) * 0.4
+    test_req = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    test_pos = torch.tensor([3071, 3071], dtype=torch.int64, device=device)
+    test_rpos = test_pos[:, None].contiguous()
+    test_seql = torch.tensor([3072, 3072], dtype=torch.int32, device=device)
+    test_rank = torch.tensor([0], dtype=torch.int64, device=device)
+    p_on = torch.empty((2, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+    p_off = torch.empty((2, BUDGET_GROUPS * 2), dtype=torch.int32, device=device)
+    isoindex.select_groups(
+        b_pdl_on,
+        index_query=test_iq,
+        request_ids=test_req,
+        query_positions=test_pos,
+        rope_positions=test_rpos,
+        sequence_lengths=test_seql,
+        return_scores=True,
+        packed_out=p_on,
+        shard_rank=test_rank,
+        shard_page_groups=PAGE_SIZE_GROUPS,
+        shard_world_size=2,
+    )
+    isoindex.select_groups(
+        b_pdl_off,
+        index_query=test_iq,
+        request_ids=test_req,
+        query_positions=test_pos,
+        rope_positions=test_rpos,
+        sequence_lengths=test_seql,
+        return_scores=True,
+        packed_out=p_off,
+        shard_rank=test_rank,
+        shard_page_groups=PAGE_SIZE_GROUPS,
+        shard_world_size=2,
+    )
+    torch.cuda.synchronize(device)
+    assert torch.equal(p_on, p_off)

@@ -16,6 +16,7 @@ from b12x._lib.compile_plan import (
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_tensor
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation.types import (
     FrozenMapping,
     MemoryRequirements,
@@ -454,6 +455,7 @@ class Caps:
             or float(self.rms_norm_eps) <= 0
         ):
             raise ValueError("rms_norm_eps must be finite and positive")
+        object.__setattr__(self, "rms_norm_eps", float(self.rms_norm_eps))
         if int(self.max_raw_state_slots) < int(self.max_batch):
             raise ValueError("max_raw_state_slots must be at least max_batch")
         if int(self.max_q_rows) < int(self.max_batch):
@@ -610,6 +612,7 @@ class _ScratchLayout:
     safe_pos_offset: int
     safe_seq_offset: int
     safe_raw_slots_offset: int
+    prep_shard_rank_offset: int | None
     topk_group_ids_offset: int
     topk_group_scores_offset: int
     partial_output_offset: int
@@ -720,7 +723,8 @@ def _scratch_layout(
         if caps.score_workspace_bytes is None
         else int(caps.score_workspace_bytes)
     )
-    full_bytes = max_q_rows * max_groups * 16
+    workspace_q_rows = min(max_q_rows, _PREFILL_WORKSPACE_MAX_ROWS)
+    full_bytes = workspace_q_rows * max_groups * 16
     if full_bytes <= budget_bytes or float(caps.z_param) > _MAX_CAPPED_Z_PARAM:
         # Four 4-byte arrays (lu_scratch, surv_ids, cand_ids, cand_scores) = 16 B/entry.
         max_cands_per_row = max_groups
@@ -730,10 +734,9 @@ def _scratch_layout(
         # more query rows per slice within the same scratch budget.
         max_cands_per_row = min(max_groups, _MAX_CANDS_PER_ROW_CAP)
     bytes_per_row = max_groups * 4 + max_cands_per_row * 12
-    rows_fit = min(max_q_rows, max(1, budget_bytes // bytes_per_row))
+    rows_fit = min(workspace_q_rows, max(1, budget_bytes // bytes_per_row))
     max_batch_groups = rows_fit * max_groups
     max_cand_entries = rows_fit * max_cands_per_row
-    workspace_q_rows = min(max_q_rows, _PREFILL_WORKSPACE_MAX_ROWS)
     max_pack_groups = (
         math.ceil(max_q_rows / COMPRESS_RATIO)
         if _use_collapse_by_4(caps)
@@ -775,6 +778,7 @@ def _scratch_layout(
     safe_pos_offset = alloc(max_q_rows * 8)
     safe_seq_offset = alloc((int(caps.max_batch) + 1) * 4)
     safe_raw_slots_offset = alloc((int(caps.max_batch) + 1) * 8)
+    prep_shard_rank_offset = alloc(8) if int(caps.page_shard_world) > 1 else None
 
     topk_group_ids_offset = alloc(max_q_rows * BUDGET_GROUPS * 4)
     topk_group_scores_offset = alloc(max_q_rows * BUDGET_GROUPS * 4)
@@ -809,6 +813,7 @@ def _scratch_layout(
         safe_pos_offset=safe_pos_offset,
         safe_seq_offset=safe_seq_offset,
         safe_raw_slots_offset=safe_raw_slots_offset,
+        prep_shard_rank_offset=prep_shard_rank_offset,
         topk_group_ids_offset=topk_group_ids_offset,
         topk_group_scores_offset=topk_group_scores_offset,
         partial_output_offset=partial_output_offset,
@@ -1332,7 +1337,27 @@ def _make_ws_facade(
     )
 
 
-@program_cache(scope="preparation")
+def _isoindex_pdl_key(
+    query_payload: FrozenMapping | Mapping[str, object],
+    config_payload: FrozenMapping | Mapping[str, object],
+    ordinal: int,
+) -> tuple[bool]:
+    del config_payload
+    max_q_rows = (
+        int(query_payload["max_q_rows"])
+        if isinstance(query_payload, Mapping) and "max_q_rows" in query_payload
+        else 0
+    )
+    if max_q_rows > _DECODE_DIRECT_ROW_CAP:
+        return (False,)
+    return (
+        sm120_consumer_pdl_enabled(
+            int(ordinal), env_var="B12X_ISOINDEX_PDL", default=True
+        ),
+    )
+
+
+@program_cache(scope="preparation", context_key=_isoindex_pdl_key)
 def compile_isoindex(
     query_payload: FrozenMapping | Mapping[str, object],
     config_payload: FrozenMapping | Mapping[str, object],
@@ -1572,7 +1597,12 @@ def compile_isoindex(
             caps, int(caps.max_q_rows), cache_only=False
         )
         include_topk_pack = int(caps.max_q_rows) <= _DECODE_DIRECT_ROW_CAP
-        use_pdl = int(caps.max_q_rows) <= _DECODE_DIRECT_ROW_CAP
+        use_pdl = (
+            int(caps.max_q_rows) <= _DECODE_DIRECT_ROW_CAP
+            and sm120_consumer_pdl_enabled(
+                int(ordinal), env_var="B12X_ISOINDEX_PDL", default=True
+            )
+        )
         cutedsl = compile_cutedsl_kernels(
             int(ordinal),
             lsb_bits=caps.lsb_bits,
@@ -2898,11 +2928,16 @@ def _isoindex_run_impl(
     fused_multi_verify = _is_fused_multi_verify(
         caps, rows, layout, cache_only=cache_only
     )
-    prep_shard_rank = (
-        torch.zeros((1,), dtype=torch.int64, device=caps.device)
-        if int(caps.page_shard_world) > 1
-        else None
-    )
+    prep_shard_rank: torch.Tensor | None = None
+    if not cache_only and int(caps.page_shard_world) > 1:
+        assert layout.prep_shard_rank_offset is not None
+        prep_shard_rank = _scratch_view(
+            scratch,
+            offset_bytes=layout.prep_shard_rank_offset,
+            shape=(1,),
+            dtype=torch.int64,
+        )
+        prep_shard_rank.zero_()
 
     with torch.cuda.device(caps.device):
         if hero_fused_decode or fused_multi_verify:
@@ -4511,8 +4546,17 @@ def _validate_packed_out(
         dtype=torch.int64,
         contiguous=True,
     )
-    if int(shard_page_groups) <= 0 or int(shard_world_size) <= 0:
+    if (
+        isinstance(shard_page_groups, bool)
+        or not isinstance(shard_page_groups, int)
+        or isinstance(shard_world_size, bool)
+        or not isinstance(shard_world_size, int)
+    ):
+        raise TypeError("shard_page_groups and shard_world_size must be integers")
+    if shard_page_groups <= 0 or shard_world_size <= 0:
         raise ValueError("packed_out requires positive shard_page_groups and shard_world_size")
+    if shard_page_groups * shard_world_size > torch.iinfo(torch.int32).max:
+        raise ValueError("shard_page_groups * shard_world_size must fit in positive int32")
     if int(caps.page_shard_world) > 1:
         if int(shard_world_size) != int(caps.page_shard_world):
             raise ValueError(
