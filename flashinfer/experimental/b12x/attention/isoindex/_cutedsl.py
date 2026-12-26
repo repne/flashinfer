@@ -3888,6 +3888,7 @@ class _IsoIndexTopK512Mixin:
             gid_thresh = Int32(sh_state[5]).to(Uint32)
             if tid == Int32(0):
                 sh_state[4] = Int32(0)
+                sh_state[7] = Int32(0)
             cute.arch.sync_threads()
 
             # Compact strictly-smaller tie group IDs first, then fill any remaining slots
@@ -3920,7 +3921,11 @@ class _IsoIndexTopK512Mixin:
                 j_base = j_base + Int32(256)
             cute.arch.sync_threads()
 
-            if Int32(sh_state[4]) < need_eq:
+            # Keep sh_state[4] strictly read-only after the barrier so every warp observes
+            # the same branch predicate before sync_threads(); accumulate eqg slots in sh_state[7].
+            lt_cnt = Int32(sh_state[4])
+            if lt_cnt < need_eq:
+                eqg_cnt_addr = sh_state_addr + Int32(28)
                 j_base = Int32(0)
                 while j_base < N:
                     j = j_base + tid
@@ -3940,10 +3945,10 @@ class _IsoIndexTopK512Mixin:
                         tot_eqg = popc_u32(m_eqg)
                         base_eqg = Int32(0)
                         if lane == Int32(0):
-                            base_eqg = atomic_add_shared_i32(eq_cnt_addr, tot_eqg)
+                            base_eqg = atomic_add_shared_i32(eqg_cnt_addr, tot_eqg)
                         base_eqg = cute.arch.shuffle_sync(base_eqg, Int32(0))
                         if is_eqg != Int32(0):
-                            slot = base_eqg + popc_u32(m_eqg & lane_mask)
+                            slot = lt_cnt + base_eqg + popc_u32(m_eqg & lane_mask)
                             if slot < need_eq:
                                 sh_hist[Int32(BUDGET_GROUPS) + slot] = j
                     j_base = j_base + Int32(256)
@@ -4984,7 +4989,7 @@ def _get_topk_expand_kernel(
     return _compile_cached(
         device_idx,
         "topk_expand",
-        12,
+        13,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512ExpandKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -5007,7 +5012,7 @@ def _get_topk_pack_kernel(
     return _compile_cached(
         device_idx,
         "topk_pack",
-        5,
+        6,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512PackKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)

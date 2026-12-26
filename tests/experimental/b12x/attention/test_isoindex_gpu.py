@@ -3324,7 +3324,7 @@ def test_select_groups_packed_out_parity():
     stream = _cutedsl.current_cuda_stream()
 
     max_cands = 9000
-    n_list = [0, 1, 17, 511, 512, 513, 2048, 7168, 8192, 9000]
+    n_list = [0, 1, 17, 511, 512, 513, 1024, 2048, 7168, 8192, 9000]
     rows = len(n_list)
     cand_ids = torch.zeros((rows, max_cands), dtype=torch.int32, device=device)
     cand_scores = torch.zeros((rows, max_cands), dtype=torch.float32, device=device)
@@ -3343,6 +3343,14 @@ def test_select_groups_packed_out_parity():
                 sc[:3] = 0.0
                 sc[3:5] = -0.0
                 sc[5:7] = -3.0
+            elif n_val == 1024:
+                # Multi-warp concurrent eqg tie-break stress: 400 strictly greater, 100 strictly
+                # smaller tie IDs, and 524 duplicate cand_ids tied at gid_thresh across all 8 warps.
+                cand_ids[b, :400] = torch.arange(1000, 1400, dtype=torch.int32, device=device)
+                cand_ids[b, 400:500] = torch.arange(0, 100, dtype=torch.int32, device=device)
+                cand_ids[b, 500:1024] = 250
+                sc[:400] = torch.linspace(2.0, 5.0, 400, device=device)
+                sc[400:1024] = 1.0
             elif n_val == 2048:
                 # 300 strictly greater, remaining 1748 tied at 0.0 cutoff.
                 sc[:] = 0.0
@@ -3363,6 +3371,7 @@ def test_select_groups_packed_out_parity():
                 sc[:500] = torch.linspace(2.0, 8.0, 500, device=device)
                 sc[500:580] = 1.5
             perm = torch.randperm(n_val, device=device)
+            cand_ids[b, :n_val] = cand_ids[b, :n_val][perm]
             sc = sc[perm]
             cand_scores[b, :n_val] = sc
 
@@ -3414,9 +3423,9 @@ def test_select_groups_packed_out_parity():
         keys_b = (bits_b << 32) | (0x7FFFFFFF - ids_b)
         take = min(n_val, 512)
         ref_top_ids = ids_b[torch.argsort(keys_b, descending=True)[:take]].tolist()
-        expected_set = set(ref_top_ids) | ({-1} if take < 512 else set())
-        assert set(out_ids[b].tolist()) == expected_set, f"expand tie mismatch row={b} n={n_val}"
-        assert set(out_ids_perm[b].tolist()) == expected_set, f"expand perm mismatch row={b} n={n_val}"
+        expected_sorted = sorted(ref_top_ids + [-1] * (512 - take))
+        assert sorted(out_ids[b].tolist()) == expected_sorted, f"expand tie mismatch row={b} n={n_val}"
+        assert sorted(out_ids_perm[b].tolist()) == expected_sorted, f"expand perm mismatch row={b} n={n_val}"
 
     for world in (2, 4):
         for rank in range(world):
@@ -3480,8 +3489,9 @@ def test_gb10_24mib_l2_fused_multi_verify_and_commit_select_groups(monkeypatch):
     torch.manual_seed(2031)
     monkeypatch.setattr(_cutedsl, "get_l2_cache_size", lambda _dev: 24 << 20)
 
-    # 256K context (65,536 groups) makes compute_prefill_q_blk return 72 < 128 on 24 MiB L2.
-    assert _cutedsl.compute_prefill_q_blk(128, 65536, 128, device.index or 0) == 72
+    # 256K context (65,536 groups) makes compute_prefill_q_blk chunk below rows=128 on 24 MiB L2
+    # (72 on 48+/188 SMs, 60 on 30 SMs).
+    assert 0 < _cutedsl.compute_prefill_q_blk(128, 65536, 128, device.index or 0) < 128
 
     rows = 128
     max_batch = 16
