@@ -1475,7 +1475,10 @@ def compile_isoindex(
         safe_pos = empty((rows,), torch.int64)
         safe_seq = empty((caps.max_batch + 1,), torch.int32)
         safe_raw = empty((caps.max_batch + 1,), torch.int64)
-        if int(caps.position_axes) == 1 and _use_decode_selector(int(caps.max_q_rows)):
+        if int(caps.position_axes) == 1 and (
+            bool(caps.single_token_per_request)
+            or _use_decode_selector(int(caps.max_q_rows))
+        ):
             launch_sanitize_metadata(
                 request_ids=request_ids,
                 query_positions=positions,
@@ -2395,29 +2398,67 @@ def _check_select_groups_aliases(
     packed_out: torch.Tensor | None = None,
     shard_rank: torch.Tensor | None = None,
     out_group_ids: torch.Tensor | None = None,
+    isoindex_msb: torch.Tensor | None = None,
+    isoindex_lsb: torch.Tensor | None = None,
+    isoindex_scale: torch.Tensor | None = None,
+    compressed_block_table: torch.Tensor | None = None,
+    index_q_norm_weight: torch.Tensor | None = None,
+    rope_cos: torch.Tensor | None = None,
+    rope_sin: torch.Tensor | None = None,
+    gauge_mu_k_nope: torch.Tensor | None = None,
+    gauge_gq_rope: torch.Tensor | None = None,
+    gauge_gk_rope: torch.Tensor | None = None,
+    gauge_GQ_nope: torch.Tensor | None = None,
+    gauge_GK_nope: torch.Tensor | None = None,
+    gauge_rad128: torch.Tensor | None = None,
+    tables_lut: torch.Tensor | None = None,
+    tables_sub_thresh: torch.Tensor | None = None,
 ) -> None:
     mutable = [("scratch", scratch)]
     if packed_out is not None:
         mutable.append(("packed_out", packed_out))
     if out_group_ids is not None:
         mutable.append(("out_group_ids", out_group_ids))
-    _require_mutation_alias_contract(
-        mutable=tuple(mutable),
-        read_only=tuple(
+    read_only = [
+        (name, tensor)
+        for name, tensor in (
+            ("index_query", index_query),
+            ("request_ids", request_ids),
+            ("query_positions", query_positions),
+            ("rope_positions", rope_positions),
+            ("sequence_lengths", sequence_lengths),
+            ("iso_request_ids", iso_request_ids),
+            ("iso_query_positions", iso_query_positions),
+            ("iso_sequence_lengths", iso_sequence_lengths),
+            ("shard_rank", shard_rank),
+        )
+        if tensor is not None
+    ]
+    if packed_out is not None or out_group_ids is not None:
+        read_only.extend(
             (name, tensor)
             for name, tensor in (
-                ("index_query", index_query),
-                ("request_ids", request_ids),
-                ("query_positions", query_positions),
-                ("rope_positions", rope_positions),
-                ("sequence_lengths", sequence_lengths),
-                ("iso_request_ids", iso_request_ids),
-                ("iso_query_positions", iso_query_positions),
-                ("iso_sequence_lengths", iso_sequence_lengths),
-                ("shard_rank", shard_rank),
+                ("isoindex_msb", isoindex_msb),
+                ("isoindex_lsb", isoindex_lsb),
+                ("isoindex_scale", isoindex_scale),
+                ("compressed_block_table", compressed_block_table),
+                ("index_q_norm_weight", index_q_norm_weight),
+                ("rope_cos", rope_cos),
+                ("rope_sin", rope_sin),
+                ("gauge.mu_k_nope", gauge_mu_k_nope),
+                ("gauge.gq_rope", gauge_gq_rope),
+                ("gauge.gk_rope", gauge_gk_rope),
+                ("gauge.GQ_nope", gauge_GQ_nope),
+                ("gauge.GK_nope", gauge_GK_nope),
+                ("gauge.rad128", gauge_rad128),
+                ("tables.lut", tables_lut),
+                ("tables.sub_thresh", tables_sub_thresh),
             )
             if tensor is not None
-        ),
+        )
+    _require_mutation_alias_contract(
+        mutable=tuple(mutable),
+        read_only=tuple(read_only),
     )
 
 
@@ -2451,6 +2492,20 @@ def _check_commit_select_groups_aliases(
     query_start_loc: torch.Tensor | None = None,
     packed_out: torch.Tensor | None = None,
     shard_rank: torch.Tensor | None = None,
+    compressed_block_table: torch.Tensor | None = None,
+    raw_state_slot_ids: torch.Tensor | None = None,
+    index_q_norm_weight: torch.Tensor | None = None,
+    index_k_norm_weight: torch.Tensor | None = None,
+    rope_cos: torch.Tensor | None = None,
+    rope_sin: torch.Tensor | None = None,
+    gauge_mu_k_nope: torch.Tensor | None = None,
+    gauge_gq_rope: torch.Tensor | None = None,
+    gauge_gk_rope: torch.Tensor | None = None,
+    gauge_GQ_nope: torch.Tensor | None = None,
+    gauge_GK_nope: torch.Tensor | None = None,
+    gauge_rad128: torch.Tensor | None = None,
+    tables_lut: torch.Tensor | None = None,
+    tables_sub_thresh: torch.Tensor | None = None,
 ) -> None:
     mutable = [
         ("scratch", scratch),
@@ -2464,33 +2519,55 @@ def _check_commit_select_groups_aliases(
     ]
     if packed_out is not None:
         mutable.append(("packed_out", packed_out))
-    _require_mutation_alias_contract(
-        mutable=tuple(mutable),
-        read_only=tuple(
+    read_only = [
+        (name, tensor)
+        for name, tensor in (
+            ("index_query", index_query),
+            ("raw_index_key", raw_index_key),
+            ("request_ids", request_ids),
+            ("query_positions", query_positions),
+            ("rope_positions", rope_positions),
+            ("sequence_lengths", sequence_lengths),
+            ("commit_compressed_block_table", commit_compressed_block_table),
+            ("commit_query_positions", commit_query_positions),
+            ("commit_sequence_lengths", commit_sequence_lengths),
+            ("is_prefilling", is_prefilling),
+            ("iso_request_ids", iso_request_ids),
+            ("iso_query_positions", iso_query_positions),
+            ("iso_sequence_lengths", iso_sequence_lengths),
+            ("commit_iso_request_ids", commit_iso_request_ids),
+            ("commit_iso_query_positions", commit_iso_query_positions),
+            ("commit_iso_sequence_lengths", commit_iso_sequence_lengths),
+            ("commit_iso_raw_state_slot_ids", commit_iso_raw_state_slot_ids),
+            ("query_start_loc", query_start_loc),
+            ("shard_rank", shard_rank),
+        )
+        if tensor is not None
+    ]
+    if packed_out is not None:
+        read_only.extend(
             (name, tensor)
             for name, tensor in (
-                ("index_query", index_query),
-                ("raw_index_key", raw_index_key),
-                ("request_ids", request_ids),
-                ("query_positions", query_positions),
-                ("rope_positions", rope_positions),
-                ("sequence_lengths", sequence_lengths),
-                ("commit_compressed_block_table", commit_compressed_block_table),
-                ("commit_query_positions", commit_query_positions),
-                ("commit_sequence_lengths", commit_sequence_lengths),
-                ("is_prefilling", is_prefilling),
-                ("iso_request_ids", iso_request_ids),
-                ("iso_query_positions", iso_query_positions),
-                ("iso_sequence_lengths", iso_sequence_lengths),
-                ("commit_iso_request_ids", commit_iso_request_ids),
-                ("commit_iso_query_positions", commit_iso_query_positions),
-                ("commit_iso_sequence_lengths", commit_iso_sequence_lengths),
-                ("commit_iso_raw_state_slot_ids", commit_iso_raw_state_slot_ids),
-                ("query_start_loc", query_start_loc),
-                ("shard_rank", shard_rank),
+                ("compressed_block_table", compressed_block_table),
+                ("raw_state_slot_ids", raw_state_slot_ids),
+                ("index_q_norm_weight", index_q_norm_weight),
+                ("index_k_norm_weight", index_k_norm_weight),
+                ("rope_cos", rope_cos),
+                ("rope_sin", rope_sin),
+                ("gauge.mu_k_nope", gauge_mu_k_nope),
+                ("gauge.gq_rope", gauge_gq_rope),
+                ("gauge.gk_rope", gauge_gk_rope),
+                ("gauge.GQ_nope", gauge_GQ_nope),
+                ("gauge.GK_nope", gauge_GK_nope),
+                ("gauge.rad128", gauge_rad128),
+                ("tables.lut", tables_lut),
+                ("tables.sub_thresh", tables_sub_thresh),
             )
             if tensor is not None
-        ),
+        )
+    _require_mutation_alias_contract(
+        mutable=tuple(mutable),
+        read_only=tuple(read_only),
     )
 
 
@@ -3087,8 +3164,11 @@ def _validated_isoindex_run(
         rows=rows,
         max_batch=state.caps.max_batch,
         device=state.caps.device,
-        require_raw_slots=_is_hero_fused_decode(
-            state.caps, rows, cache_only=cache_only
+        require_raw_slots=(
+            _is_hero_fused_decode(state.caps, rows, cache_only=cache_only)
+            or _is_fused_multi_verify(
+                state.caps, rows, state._layout, cache_only=cache_only
+            )
         ),
         iso_request_ids=iso_request_ids,
         iso_query_positions=iso_query_positions,
@@ -3453,6 +3533,21 @@ def _isoindex_select_groups_op(
         packed_out=packed_out,
         shard_rank=shard_rank,
         out_group_ids=out_group_ids,
+        isoindex_msb=isoindex_msb,
+        isoindex_lsb=isoindex_lsb,
+        isoindex_scale=isoindex_scale,
+        compressed_block_table=compressed_block_table,
+        index_q_norm_weight=index_q_norm_weight,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+        gauge_mu_k_nope=gauge_mu_k_nope,
+        gauge_gq_rope=gauge_gq_rope,
+        gauge_gk_rope=gauge_gk_rope,
+        gauge_GQ_nope=gauge_GQ_nope,
+        gauge_GK_nope=gauge_GK_nope,
+        gauge_rad128=gauge_rad128,
+        tables_lut=tables_lut,
+        tables_sub_thresh=tables_sub_thresh,
     )
 
     gauge = IsoIndexGauge.from_validated(
@@ -3744,6 +3839,20 @@ def _isoindex_commit_and_select_groups_op(
         query_start_loc=query_start_loc,
         packed_out=packed_out,
         shard_rank=shard_rank,
+        compressed_block_table=compressed_block_table,
+        raw_state_slot_ids=raw_state_slot_ids,
+        index_q_norm_weight=index_q_norm_weight,
+        index_k_norm_weight=index_k_norm_weight,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+        gauge_mu_k_nope=gauge_mu_k_nope,
+        gauge_gq_rope=gauge_gq_rope,
+        gauge_gk_rope=gauge_gk_rope,
+        gauge_GQ_nope=gauge_GQ_nope,
+        gauge_GK_nope=gauge_GK_nope,
+        gauge_rad128=gauge_rad128,
+        tables_lut=tables_lut,
+        tables_sub_thresh=tables_sub_thresh,
     )
 
     gauge = IsoIndexGauge.from_validated(
@@ -4434,8 +4543,12 @@ def select_groups(
     shard_page_groups: int = 0,
     shard_world_size: int = 1,
     out_group_ids: torch.Tensor | None = None,
-) -> LocalSelection:
-    """Score populated IsoIndex bit-plane caches and return top-512 group IDs (and optional scores)."""
+) -> LocalSelection | None:
+    """Score populated IsoIndex bit-plane caches and return top-512 group IDs (and optional scores).
+
+    When ``packed_out`` is provided, writes sorted packed ``(orderable_score_i32, global_group_id_i32)``
+    rows directly into ``packed_out`` without populating scratch selection buffers and returns ``None``.
+    """
     if not isinstance(binding, Binding) or not isinstance(binding.plan, Plan):
         raise TypeError("IsoIndex select_groups requires a prepared binding")
     if binding.selection_stream is not None:
@@ -4527,6 +4640,8 @@ def select_groups(
         int(shard_world_size),
         out_group_ids,
     )
+    if packed_out is not None:
+        return None
     layout = binding.state._layout
     if out_group_ids is not None:
         group_ids = out_group_ids
@@ -4585,8 +4700,12 @@ def commit_and_select_groups(
     shard_rank: torch.Tensor | None = None,
     shard_page_groups: int = 0,
     shard_world_size: int = 1,
-) -> LocalSelection:
-    """Horizontally fuse 1-axis raw-ring/bit-plane commit with sharded top-512 group selection."""
+) -> LocalSelection | None:
+    """Horizontally fuse 1-axis raw-ring/bit-plane commit with sharded top-512 group selection.
+
+    When ``packed_out`` is provided, writes sorted packed ``(orderable_score_i32, global_group_id_i32)``
+    rows directly into ``packed_out`` without populating scratch selection buffers and returns ``None``.
+    """
     if not isinstance(binding, Binding) or not isinstance(binding.plan, Plan):
         raise TypeError("IsoIndex commit_and_select_groups requires a prepared binding")
     if binding.selection_stream is not None:
@@ -4717,6 +4836,8 @@ def commit_and_select_groups(
         int(shard_page_groups),
         int(shard_world_size),
     )
+    if packed_out is not None:
+        return None
     layout = binding.state._layout
     indices_offset = (
         int(layout.topk_group_ids_offset_key)

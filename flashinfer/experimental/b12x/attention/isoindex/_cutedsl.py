@@ -3589,6 +3589,49 @@ class _IsoIndexTopK512Mixin:
         cute.arch.sync_threads()
 
     @cute.jit
+    def _scan_hist256_asc(
+        self,
+        sh_hist,
+        sh_wsum,
+        sh_state,
+        tid: Int32,
+        warp: Int32,
+        lane: Int32,
+        prefix_val: Uint32,
+        rem: Int32,
+        shift: Uint32,
+        low_mask: Uint32,
+    ):
+        c = Int32(sh_hist[Int32(BUDGET_GROUPS) + tid])
+        wp = c
+        for sh in cutlass.range_constexpr(5):
+            d = Int32(1 << sh)
+            src = lane - d if lane >= d else Int32(0)
+            t = cute.arch.shuffle_sync(wp, src)
+            if lane >= d:
+                wp = wp + t
+        if lane == Int32(31):
+            sh_wsum[warp] = wp
+        cute.arch.sync_threads()
+
+        wb = Int32(0)
+        for w in cutlass.range_constexpr(8):
+            if Int32(w) < warp:
+                wb = wb + Int32(sh_wsum[w])
+        incl = wb + wp
+        excl = incl - c
+        if (excl < rem) & (incl >= rem):
+            rem_next = rem - excl
+            is_done = rem_next == c
+            next_val = prefix_val | (tid.to(Uint32) << shift)
+            if is_done:
+                next_val = next_val | low_mask
+            sh_state[5] = next_val.to(Int32)
+            sh_state[6] = rem_next
+            sh_state[7] = Int32(1) if is_done else Int32(0)
+        cute.arch.sync_threads()
+
+    @cute.jit
     def _compact_winner_cols(
         self,
         items: tuple,
@@ -3596,7 +3639,6 @@ class _IsoIndexTopK512Mixin:
         lane_mask: Uint32,
         gt_cnt_addr: Int32,
         eq_cnt_addr: Int32,
-        sh_state,
         sh_hist,
     ):
         # Warp-uniform single-pass compaction of winning candidate indices into reused sh_hist:
@@ -3632,10 +3674,9 @@ class _IsoIndexTopK512Mixin:
             for idx in cutlass.range_constexpr(len(items)):
                 e_offs.append(tot_e)
                 tot_e = tot_e + popc_u32(me[idx])
-            base_e = Int32(BUDGET_GROUPS)
+            base_e = Int32(0)
             if lane == Int32(0):
-                if Int32(sh_state[4]) < Int32(BUDGET_GROUPS):
-                    base_e = atomic_add_shared_i32(eq_cnt_addr, tot_e)
+                base_e = atomic_add_shared_i32(eq_cnt_addr, tot_e)
             base_e = cute.arch.shuffle_sync(base_e, Int32(0))
             if base_e < Int32(BUDGET_GROUPS):
                 for idx in cutlass.range_constexpr(len(items)):
@@ -3648,6 +3689,7 @@ class _IsoIndexTopK512Mixin:
     @cute.jit
     def _radix_select_512(
         self,
+        cand_ids,
         cand_scores,
         c_row: Int64,
         N: Int32,
@@ -3861,7 +3903,6 @@ class _IsoIndexTopK512Mixin:
                 lane_mask,
                 gt_cnt_addr,
                 eq_cnt_addr,
-                sh_state,
                 sh_hist,
             )
             base_j = base_j + Int32(1024)
@@ -3885,7 +3926,6 @@ class _IsoIndexTopK512Mixin:
                 lane_mask,
                 gt_cnt_addr,
                 eq_cnt_addr,
-                sh_state,
                 sh_hist,
             )
             tail_off = tail_off + Int32(256)
@@ -3895,6 +3935,125 @@ class _IsoIndexTopK512Mixin:
         total_gt = Int32(sh_state[3])
         if total_gt > Int32(BUDGET_GROUPS):
             total_gt = Int32(BUDGET_GROUPS)
+        total_eq = Int32(sh_state[4])
+        need_eq = Int32(BUDGET_GROUPS) - total_gt
+
+        # Deterministic cutoff tie-breaking: when more candidates tie at thresh_bits than
+        # remaining budget slots, select the need_eq smallest logical group IDs via an
+        # exact 4-pass 8-bit ascending radix select in sh_hist[512..767] (zero extra SMEM,
+        # preserving sh_hist[0..total_gt-1] untouched and zero overhead on non-tie rows).
+        if (need_eq > Int32(0)) & (total_eq > need_eq):
+            sh_tie_hist_addr = sh_hist_addr + Int32(BUDGET_GROUPS * 4)
+            if tid == Int32(0):
+                sh_state[5] = Int32(0)
+                sh_state[6] = need_eq
+                sh_state[7] = Int32(0)
+            cute.arch.sync_threads()
+
+            for p_step in cutlass.range_constexpr(4):
+                shift_py = 24 - 8 * p_step
+                pmask_py = (0xFFFFFFFF << (shift_py + 8)) & 0xFFFFFFFF if p_step > 0 else 0
+                low_mask_py = (1 << shift_py) - 1
+                if Int32(sh_state[7]) == Int32(0):
+                    prefix_mask = Uint32(pmask_py)
+                    prefix_val = Int32(sh_state[5]).to(Uint32)
+                    rem_g = Int32(sh_state[6])
+                    shift_u = Uint32(shift_py)
+                    sh_hist[Int32(BUDGET_GROUPS) + tid] = Int32(0)
+                    cute.arch.sync_threads()
+
+                    j = tid
+                    while j < N:
+                        bv = (
+                            Uint32(sh_bits[j])
+                            if (use_smem != Int32(0))
+                            else (f32_to_raw_bits(fmax_f32(Float32(cand_scores[c_row + j.to(Int64)]), Float32(0.0))) & Uint32(0x7FFFFFFF))
+                        )
+                        if bv == thresh_bits:
+                            gk = Int32(cand_ids[c_row + j.to(Int64)]).to(Uint32) ^ Uint32(0x80000000)
+                            if (gk & prefix_mask) == prefix_val:
+                                bin_idx = ((gk >> shift_u) & Uint32(0xFF)).to(Int32)
+                                red_add_shared_i32(sh_tie_hist_addr + bin_idx * Int32(4), Int32(1))
+                        j = j + Int32(256)
+                    cute.arch.sync_threads()
+
+                    self._scan_hist256_asc(
+                        sh_hist,
+                        sh_wsum,
+                        sh_state,
+                        tid,
+                        warp,
+                        lane,
+                        prefix_val,
+                        rem_g,
+                        shift_u,
+                        Uint32(low_mask_py),
+                    )
+
+            gid_thresh = Int32(sh_state[5]).to(Uint32)
+            if tid == Int32(0):
+                sh_state[4] = Int32(0)
+            cute.arch.sync_threads()
+
+            # Compact strictly-smaller tie group IDs first, then fill any remaining slots
+            # with gid_key == gid_thresh (handles both distinct and duplicate cand_ids).
+            j_base = Int32(0)
+            while j_base < N:
+                j = j_base + tid
+                is_lt = Int32(0)
+                if j < N:
+                    bv = (
+                        Uint32(sh_bits[j])
+                        if (use_smem != Int32(0))
+                        else (f32_to_raw_bits(fmax_f32(Float32(cand_scores[c_row + j.to(Int64)]), Float32(0.0))) & Uint32(0x7FFFFFFF))
+                    )
+                    if bv == thresh_bits:
+                        gk = Int32(cand_ids[c_row + j.to(Int64)]).to(Uint32) ^ Uint32(0x80000000)
+                        if gk < gid_thresh:
+                            is_lt = Int32(1)
+                m_lt = ballot_sync_all(is_lt)
+                if m_lt != Uint32(0):
+                    tot_lt = popc_u32(m_lt)
+                    base_lt = Int32(0)
+                    if lane == Int32(0):
+                        base_lt = atomic_add_shared_i32(eq_cnt_addr, tot_lt)
+                    base_lt = cute.arch.shuffle_sync(base_lt, Int32(0))
+                    if is_lt != Int32(0):
+                        slot = base_lt + popc_u32(m_lt & lane_mask)
+                        if slot < need_eq:
+                            sh_hist[Int32(BUDGET_GROUPS) + slot] = j
+                j_base = j_base + Int32(256)
+            cute.arch.sync_threads()
+
+            if Int32(sh_state[4]) < need_eq:
+                j_base = Int32(0)
+                while j_base < N:
+                    j = j_base + tid
+                    is_eqg = Int32(0)
+                    if j < N:
+                        bv = (
+                            Uint32(sh_bits[j])
+                            if (use_smem != Int32(0))
+                            else (f32_to_raw_bits(fmax_f32(Float32(cand_scores[c_row + j.to(Int64)]), Float32(0.0))) & Uint32(0x7FFFFFFF))
+                        )
+                        if bv == thresh_bits:
+                            gk = Int32(cand_ids[c_row + j.to(Int64)]).to(Uint32) ^ Uint32(0x80000000)
+                            if gk == gid_thresh:
+                                is_eqg = Int32(1)
+                    m_eqg = ballot_sync_all(is_eqg)
+                    if m_eqg != Uint32(0):
+                        tot_eqg = popc_u32(m_eqg)
+                        base_eqg = Int32(0)
+                        if lane == Int32(0):
+                            base_eqg = atomic_add_shared_i32(eq_cnt_addr, tot_eqg)
+                        base_eqg = cute.arch.shuffle_sync(base_eqg, Int32(0))
+                        if is_eqg != Int32(0):
+                            slot = base_eqg + popc_u32(m_eqg & lane_mask)
+                            if slot < need_eq:
+                                sh_hist[Int32(BUDGET_GROUPS) + slot] = j
+                    j_base = j_base + Int32(256)
+                cute.arch.sync_threads()
+
         return use_smem, total_gt
 
 
@@ -4081,6 +4240,7 @@ class IsoIndexTopK512ExpandKernel(_IsoIndexTopK512Mixin):
                 sh_state_addr = smem_ptr_to_u32(sh_state.iterator)
 
                 use_smem, total_gt = self._radix_select_512(
+                    cand_ids,
                     cand_scores,
                     c_row,
                     N,
@@ -4412,6 +4572,7 @@ class IsoIndexTopK512PackKernel(_IsoIndexTopK512Mixin):
                     )
             else:
                 use_smem, total_gt = self._radix_select_512(
+                    cand_ids,
                     cand_scores,
                     c_row,
                     N,
@@ -4939,7 +5100,7 @@ def _get_topk_expand_kernel(
     return _compile_cached(
         device_idx,
         "topk_expand",
-        10,
+        11,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512ExpandKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -4962,7 +5123,7 @@ def _get_topk_pack_kernel(
     return _compile_cached(
         device_idx,
         "topk_pack",
-        3,
+        4,
         (bool(use_pdl), int(page_shard_world)),
         lambda: IsoIndexTopK512PackKernel(
             use_pdl=bool(use_pdl), page_shard_world=int(page_shard_world)
@@ -5790,8 +5951,15 @@ def select_positions_prefill_cutedsl(
         ws, T_q, write_scores=write_scores
     )
     dev_idx = _device_index(pool.device)
+    has_multi_commit = (raw_index_key is not None) and (query_start_loc is not None)
     if q_blk is None:
-        q_blk = compute_prefill_q_blk(T_q, eff_G, max_q_fit, dev_idx)
+        if has_multi_commit and T_q <= max_q_fit:
+            # Multi-token fused commit executes one unchunked IsoIndexMultiCommitAndPrepKernel
+            # over all T_q rows before Pass1Quad; bypass L2-based prefill chunking whenever
+            # the full batch fits in scratch (e.g. 80-128 rows on SM121's 24 MiB L2).
+            q_blk = T_q
+        else:
+            q_blk = compute_prefill_q_blk(T_q, eff_G, max_q_fit, dev_idx)
     else:
         q_blk = min(int(q_blk), max_q_fit)
     if (not pack_sharded) and int(outg_tensor.shape[0]) < min(T_q, q_blk):
