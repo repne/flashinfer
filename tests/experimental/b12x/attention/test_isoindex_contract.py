@@ -1019,7 +1019,6 @@ def test_cutedsl_host_wrapper_capacity_guards():
             programs={
                 "prep": None,
                 "pass1_quad": None,
-                "hist_thresh": None,
                 "filter_vec4": None,
                 "refine_nc": None,
                 "topk_expand": None,
@@ -1047,8 +1046,9 @@ def test_cutedsl_host_wrapper_capacity_guards():
     )
     assert _cutedsl._selector_capacity(uncapped_ws, 2, write_scores=True) == (1024, 1024, 1024, 2)
 
-    # TopK512Expand SMEM allocation must fit inside SM12x's 3-CTA/SM budget (33,109 B).
-    topk_smem_bytes = _cutedsl.TOPK_SMEM_CAP * 8 + 256 * 4 + (8 + 8 + 8 + 4) * 4
+    # TopK512Expand SMEM allocation must fit inside SM12x's 3-CTA/SM budget (33,109 B):
+    # sh_bits (TOPK_SMEM_CAP * 4) + sh_hist (1024 * 4) + warp/state arrays (28 * 4).
+    topk_smem_bytes = _cutedsl.TOPK_SMEM_CAP * 4 + 1024 * 4 + (8 + 8 + 8 + 4) * 4
     assert topk_smem_bytes <= 33109
 
 
@@ -1199,12 +1199,12 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
     pytest.importorskip("cutlass")
     pytest.importorskip("triton")
     context = multiprocessing.get_context("spawn")
-    # Cover SM120 decode-only (single-token and multi-row <= 128, no pass1_quad),
-    # SM120 prefill 3-axis (> 128 rows, with pass1_quad), SM121 GB10 (101376 B SMEM)
-    # decode-only, and SM121 GB10 prefill 3-axis planning.
+    # Cover SM120 decode-only (single-token, no pass1_quad), SM120 multi-token verify
+    # (max_q_rows > max_batch <= 128, with pass1_quad), SM120 prefill 3-axis (> 128 rows,
+    # with pass1_quad), SM121 GB10 (101376 B SMEM) decode-only, and SM121 GB10 prefill 3-axis.
     cases = (
         (True, 1, 4, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
-        (False, 1, 72, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", False),
+        (False, 1, 72, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
         (False, 3, 136, (12, 0), 170, 232448, "NVIDIA GeForce RTX 5090", True),
         (True, 1, 4, (12, 1), 48, 101376, "NVIDIA GB10", False),
         (False, 3, 136, (12, 1), 48, 101376, "NVIDIA GB10", True),
@@ -1275,14 +1275,13 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
             "attention.isoindex.pack",
             "attention.isoindex.prep",
             "attention.isoindex.pass1",
-            "attention.isoindex.hist_thresh",
             "attention.isoindex.filter",
             "attention.isoindex.refine",
             "attention.isoindex.topk_expand",
         }
         assert expected_cute <= names
         filter_count = sum(1 for _, _, n in ref if n == "attention.isoindex.filter")
-        assert filter_count == (4 if expect_prefill else 2)
+        assert filter_count == 2
         if expect_prefill:
             assert "attention.isoindex.pass1_quad" in names
         else:
@@ -1291,3 +1290,11 @@ def test_offline_compile_planning_retains_cutedsl_and_is_pool_invariant(tmp_path
             assert "attention.isoindex.commit_prep" in names
         else:
             assert "attention.isoindex.commit_prep" not in names
+        if (not single_token) and axes == 1 and max_q_rows <= 128:
+            assert "attention.isoindex.multi_commit_prep" in names
+        else:
+            assert "attention.isoindex.multi_commit_prep" not in names
+        if max_q_rows <= 128:
+            assert "attention.isoindex.topk_pack" in names
+        else:
+            assert "attention.isoindex.topk_pack" not in names

@@ -623,6 +623,17 @@ def _use_decode_selector(rows: int) -> bool:
     return int(rows) <= _DECODE_DIRECT_ROW_CAP
 
 
+def _use_quad_selector(caps: Caps, rows: int) -> bool:
+    """Use 4-query Pass1Quad + L1/L2-cached Refine for prefill and multi-token verify."""
+    if not _use_decode_selector(rows):
+        return True
+    return (
+        not bool(caps.single_token_per_request)
+        and int(caps.max_q_rows) > int(caps.max_batch)
+        and int(rows) >= 4
+    )
+
+
 def _is_hero_fused_decode(
     caps: Caps,
     rows: int,
@@ -635,6 +646,34 @@ def _is_hero_fused_decode(
         and int(caps.position_axes) == 1
         and _use_decode_selector(rows)
     )
+
+
+def _single_slice_row_cap(caps: Caps, layout: _ScratchLayout) -> int:
+    return min(
+        int(layout.workspace_q_rows),
+        int(layout.max_batch_groups) // int(caps.max_groups),
+        int(layout.max_cand_entries) // int(layout.max_cands_per_row),
+    )
+
+
+def _is_fused_multi_verify(
+    caps: Caps,
+    rows: int,
+    layout: _ScratchLayout | None = None,
+    *,
+    cache_only: bool,
+) -> bool:
+    if (
+        cache_only
+        or bool(caps.single_token_per_request)
+        or int(caps.position_axes) != 1
+        or not _use_decode_selector(int(caps.max_q_rows))
+        or not _use_decode_selector(rows)
+    ):
+        return False
+    if layout is not None and int(rows) > _single_slice_row_cap(caps, layout):
+        return False
+    return True
 
 
 def _need_staging_q(caps: Caps) -> bool:
@@ -1418,7 +1457,7 @@ def compile_isoindex(
         safe_pos = empty((rows,), torch.int64)
         safe_seq = empty((caps.max_batch + 1,), torch.int32)
         safe_raw = empty((caps.max_batch + 1,), torch.int64)
-        if caps.single_token_per_request and int(caps.position_axes) == 1:
+        if int(caps.position_axes) == 1 and _use_decode_selector(int(caps.max_q_rows)):
             launch_sanitize_metadata(
                 request_ids=request_ids,
                 query_positions=positions,
@@ -1507,13 +1546,19 @@ def compile_isoindex(
                     _prepared=qsa_support,
                 )
 
-        include_prefill = not _use_decode_selector(int(caps.max_q_rows))
+        include_prefill = _use_quad_selector(caps, int(caps.max_q_rows))
+        include_multi_commit_prep = _is_fused_multi_verify(
+            caps, int(caps.max_q_rows), cache_only=False
+        )
+        include_topk_pack = int(caps.max_q_rows) <= _DECODE_DIRECT_ROW_CAP
         cutedsl = compile_cutedsl_kernels(
             int(ordinal),
             lsb_bits=caps.lsb_bits,
             position_axes=caps.position_axes,
             single_token_per_request=caps.single_token_per_request,
             include_prefill=include_prefill,
+            include_multi_commit_prep=include_multi_commit_prep,
+            include_topk_pack=include_topk_pack,
         )
 
     return IsoIndexPrograms(
@@ -1691,6 +1736,51 @@ def _require_selection_abi(
             isoindex_scale=isoindex_scale,
             compressed_block_table=compressed_block_table,
             index_q_norm_weight=index_q_norm_weight,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+        ),
+    )
+
+
+def _require_commit_selection_abi(
+    expected: FrozenMapping,
+    *,
+    request_ids: torch.Tensor,
+    rope_positions: torch.Tensor,
+    index_query: torch.Tensor,
+    raw_index_key: torch.Tensor,
+    isoindex_msb: torch.Tensor,
+    isoindex_lsb: torch.Tensor,
+    isoindex_scale: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    raw_k_ring: torch.Tensor,
+    raw_logical_positions: torch.Tensor,
+    raw_rope_positions: torch.Tensor,
+    raw_interval_start_positions: torch.Tensor,
+    raw_state_slot_ids: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    index_k_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+) -> None:
+    _require_operand_abi(
+        expected["operands"],
+        dict(
+            request_ids=request_ids,
+            rope_positions=rope_positions,
+            index_query=index_query,
+            raw_index_key=raw_index_key,
+            isoindex_msb=isoindex_msb,
+            isoindex_lsb=isoindex_lsb,
+            isoindex_scale=isoindex_scale,
+            compressed_block_table=compressed_block_table,
+            raw_k_ring=raw_k_ring,
+            raw_logical_positions=raw_logical_positions,
+            raw_rope_positions=raw_rope_positions,
+            raw_interval_start_positions=raw_interval_start_positions,
+            raw_state_slot_ids=raw_state_slot_ids,
+            index_q_norm_weight=index_q_norm_weight,
+            index_k_norm_weight=index_k_norm_weight,
             rope_cos=rope_cos,
             rope_sin=rope_sin,
         ),
@@ -2281,9 +2371,17 @@ def _check_select_groups_aliases(
     iso_request_ids: torch.Tensor | None,
     iso_query_positions: torch.Tensor | None,
     iso_sequence_lengths: torch.Tensor | None,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    out_group_ids: torch.Tensor | None = None,
 ) -> None:
+    mutable = [("scratch", scratch)]
+    if packed_out is not None:
+        mutable.append(("packed_out", packed_out))
+    if out_group_ids is not None:
+        mutable.append(("out_group_ids", out_group_ids))
     _require_mutation_alias_contract(
-        mutable=(("scratch", scratch),),
+        mutable=tuple(mutable),
         read_only=tuple(
             (name, tensor)
             for name, tensor in (
@@ -2295,6 +2393,80 @@ def _check_select_groups_aliases(
                 ("iso_request_ids", iso_request_ids),
                 ("iso_query_positions", iso_query_positions),
                 ("iso_sequence_lengths", iso_sequence_lengths),
+                ("shard_rank", shard_rank),
+            )
+            if tensor is not None
+        ),
+    )
+
+
+def _check_commit_select_groups_aliases(
+    *,
+    scratch: torch.Tensor,
+    isoindex_msb: torch.Tensor,
+    isoindex_lsb: torch.Tensor,
+    isoindex_scale: torch.Tensor,
+    raw_k_ring: torch.Tensor,
+    raw_logical_positions: torch.Tensor,
+    raw_rope_positions: torch.Tensor,
+    raw_interval_start_positions: torch.Tensor,
+    index_query: torch.Tensor,
+    raw_index_key: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    commit_compressed_block_table: torch.Tensor,
+    commit_query_positions: torch.Tensor,
+    commit_sequence_lengths: torch.Tensor,
+    is_prefilling: torch.Tensor,
+    iso_request_ids: torch.Tensor | None,
+    iso_query_positions: torch.Tensor | None,
+    iso_sequence_lengths: torch.Tensor | None,
+    commit_iso_request_ids: torch.Tensor | None,
+    commit_iso_query_positions: torch.Tensor | None,
+    commit_iso_sequence_lengths: torch.Tensor | None,
+    commit_iso_raw_state_slot_ids: torch.Tensor | None,
+    query_start_loc: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+) -> None:
+    mutable = [
+        ("scratch", scratch),
+        ("isoindex_msb", isoindex_msb),
+        ("isoindex_lsb", isoindex_lsb),
+        ("isoindex_scale", isoindex_scale),
+        ("raw_k_ring", raw_k_ring),
+        ("raw_logical_positions", raw_logical_positions),
+        ("raw_rope_positions", raw_rope_positions),
+        ("raw_interval_start_positions", raw_interval_start_positions),
+    ]
+    if packed_out is not None:
+        mutable.append(("packed_out", packed_out))
+    _require_mutation_alias_contract(
+        mutable=tuple(mutable),
+        read_only=tuple(
+            (name, tensor)
+            for name, tensor in (
+                ("index_query", index_query),
+                ("raw_index_key", raw_index_key),
+                ("request_ids", request_ids),
+                ("query_positions", query_positions),
+                ("rope_positions", rope_positions),
+                ("sequence_lengths", sequence_lengths),
+                ("commit_compressed_block_table", commit_compressed_block_table),
+                ("commit_query_positions", commit_query_positions),
+                ("commit_sequence_lengths", commit_sequence_lengths),
+                ("is_prefilling", is_prefilling),
+                ("iso_request_ids", iso_request_ids),
+                ("iso_query_positions", iso_query_positions),
+                ("iso_sequence_lengths", iso_sequence_lengths),
+                ("commit_iso_request_ids", commit_iso_request_ids),
+                ("commit_iso_query_positions", commit_iso_query_positions),
+                ("commit_iso_sequence_lengths", commit_iso_sequence_lengths),
+                ("commit_iso_raw_state_slot_ids", commit_iso_raw_state_slot_ids),
+                ("query_start_loc", query_start_loc),
+                ("shard_rank", shard_rank),
             )
             if tensor is not None
         ),
@@ -2493,6 +2665,10 @@ def _launch_stage1_selector(
     topk_group_ids_out: torch.Tensor,
     topk_group_scores_out: torch.Tensor | None = None,
     return_scores: bool = False,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    shard_page_groups: int = 0,
+    shard_world_size: int = 1,
 ) -> None:
     from . import _cutedsl
 
@@ -2516,15 +2692,19 @@ def _launch_stage1_selector(
         out_group_ids_out=topk_group_ids_out,
         out_group_scores_out=topk_group_scores_out,
         return_scores=bool(return_scores),
+        packed_out=packed_out,
+        shard_rank=shard_rank,
+        shard_page_groups=int(shard_page_groups),
+        shard_world_size=int(shard_world_size),
         programs=programs.cutedsl,
     )
-    if _use_decode_selector(rows):
-        _cutedsl.select_positions_cutedsl(**common)
-    else:
+    if _use_quad_selector(caps, rows):
         _cutedsl.select_positions_prefill_cutedsl(
             **common,
             selected_positions_out=selected_positions_out,
         )
+    else:
+        _cutedsl.select_positions_cutedsl(**common)
 
 
 def _isoindex_run_impl(
@@ -2616,9 +2796,12 @@ def _isoindex_run_impl(
     hero_fused_decode = _is_hero_fused_decode(
         caps, rows, cache_only=cache_only
     )
+    fused_multi_verify = _is_fused_multi_verify(
+        caps, rows, layout, cache_only=cache_only
+    )
 
     with torch.cuda.device(caps.device):
-        if hero_fused_decode:
+        if hero_fused_decode or fused_multi_verify:
             safe_req, safe_pos, safe_seq, safe_raw = _resolve_sentinel_metadata(
                 rows=rows,
                 max_batch=caps.max_batch,
@@ -2634,7 +2817,7 @@ def _isoindex_run_impl(
                 layout=layout,
                 support=programs.support,
             )
-            _cutedsl.select_positions_cutedsl(
+            fused_kwargs = dict(
                 pool=pool,
                 ws=ws,
                 gauge=gauge,
@@ -2652,6 +2835,8 @@ def _isoindex_run_impl(
                 raw_interval_start_positions=raw_interval_start_positions,
                 is_prefilling=is_prefilling,
                 k_norm_w=index_k_norm_weight,
+                query_start_loc=query_start_loc if fused_multi_verify else None,
+                max_batch=int(caps.max_batch) if fused_multi_verify else None,
                 z_param=float(caps.z_param),
                 apply_norm_rope=True,
                 q_norm_w=index_q_norm_weight,
@@ -2660,6 +2845,13 @@ def _isoindex_run_impl(
                 rms_eps=float(caps.rms_norm_eps),
                 programs=programs.cutedsl,
             )
+            if fused_multi_verify and _use_quad_selector(caps, rows):
+                _cutedsl.select_positions_prefill_cutedsl(
+                    **fused_kwargs,
+                    selected_positions_out=selected_positions[:rows],
+                )
+            else:
+                _cutedsl.select_positions_cutedsl(**fused_kwargs)
         else:
             # Multi-token (prefill/verify/mixed), cache_only, or 3-axis MRoPE path.
             pack_k = _scratch_view(
@@ -3146,7 +3338,10 @@ def _isoindex_run_fake(
     return None
 
 
-@torch.library.custom_op("b12x::isoindex_select_groups", mutates_args=("scratch",))
+@torch.library.custom_op(
+    "b12x::isoindex_select_groups",
+    mutates_args=("scratch", "packed_out", "out_group_ids"),
+)
 def _isoindex_select_groups_op(
     plan_handle: int,
     index_query: torch.Tensor,
@@ -3174,6 +3369,11 @@ def _isoindex_select_groups_op(
     iso_query_positions: torch.Tensor | None = None,
     iso_sequence_lengths: torch.Tensor | None = None,
     return_scores: bool = False,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    shard_page_groups: int = 0,
+    shard_world_size: int = 1,
+    out_group_ids: torch.Tensor | None = None,
 ) -> None:
     state = require_prepared(
         plan_from_handle(plan_handle), "attention.isoindex", index_query.device
@@ -3220,6 +3420,9 @@ def _isoindex_select_groups_op(
         iso_request_ids=iso_request_ids,
         iso_query_positions=iso_query_positions,
         iso_sequence_lengths=iso_sequence_lengths,
+        packed_out=packed_out,
+        shard_rank=shard_rank,
+        out_group_ids=out_group_ids,
     )
 
     gauge = IsoIndexGauge.from_validated(
@@ -3231,11 +3434,15 @@ def _isoindex_select_groups_op(
         rad128=gauge_rad128,
     )
     pool = _make_pool_facade(isoindex_msb, isoindex_lsb, isoindex_scale, caps.lsb_bits)
-    topk_group_ids = _scratch_view(
-        scratch,
-        offset_bytes=layout.topk_group_ids_offset,
-        shape=(int(caps.max_q_rows), BUDGET_GROUPS),
-        dtype=torch.int32,
+    topk_group_ids = (
+        out_group_ids
+        if out_group_ids is not None
+        else _scratch_view(
+            scratch,
+            offset_bytes=layout.topk_group_ids_offset,
+            shape=(int(caps.max_q_rows), BUDGET_GROUPS),
+            dtype=torch.int32,
+        )
     )
     topk_group_scores = (
         _scratch_view(
@@ -3309,6 +3516,10 @@ def _isoindex_select_groups_op(
                 topk_group_scores[:rows] if topk_group_scores is not None else None
             ),
             return_scores=bool(return_scores),
+            packed_out=packed_out,
+            shard_rank=shard_rank,
+            shard_page_groups=int(shard_page_groups),
+            shard_world_size=int(shard_world_size),
         )
 
 
@@ -3340,6 +3551,376 @@ def _isoindex_select_groups_fake(
     iso_query_positions: torch.Tensor | None = None,
     iso_sequence_lengths: torch.Tensor | None = None,
     return_scores: bool = False,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    shard_page_groups: int = 0,
+    shard_world_size: int = 1,
+    out_group_ids: torch.Tensor | None = None,
+) -> None:
+    return None
+
+
+@torch.library.custom_op(
+    "b12x::isoindex_commit_and_select_groups",
+    mutates_args=(
+        "scratch",
+        "isoindex_msb",
+        "isoindex_lsb",
+        "isoindex_scale",
+        "raw_k_ring",
+        "raw_logical_positions",
+        "raw_rope_positions",
+        "raw_interval_start_positions",
+        "packed_out",
+    ),
+)
+def _isoindex_commit_and_select_groups_op(
+    plan_handle: int,
+    index_query: torch.Tensor,
+    raw_index_key: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    commit_compressed_block_table: torch.Tensor,
+    commit_query_positions: torch.Tensor,
+    commit_sequence_lengths: torch.Tensor,
+    is_prefilling: torch.Tensor,
+    scratch: torch.Tensor,
+    isoindex_msb: torch.Tensor,
+    isoindex_lsb: torch.Tensor,
+    isoindex_scale: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    raw_k_ring: torch.Tensor,
+    raw_logical_positions: torch.Tensor,
+    raw_rope_positions: torch.Tensor,
+    raw_interval_start_positions: torch.Tensor,
+    raw_state_slot_ids: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    index_k_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    gauge_mu_k_nope: torch.Tensor,
+    gauge_gq_rope: torch.Tensor,
+    gauge_gk_rope: torch.Tensor,
+    gauge_GQ_nope: torch.Tensor,
+    gauge_GK_nope: torch.Tensor,
+    gauge_rad128: torch.Tensor,
+    tables_lut: torch.Tensor,
+    tables_sub_thresh: torch.Tensor,
+    iso_request_ids: torch.Tensor | None = None,
+    iso_query_positions: torch.Tensor | None = None,
+    iso_sequence_lengths: torch.Tensor | None = None,
+    commit_iso_request_ids: torch.Tensor | None = None,
+    commit_iso_query_positions: torch.Tensor | None = None,
+    commit_iso_sequence_lengths: torch.Tensor | None = None,
+    commit_iso_raw_state_slot_ids: torch.Tensor | None = None,
+    return_scores: bool = False,
+    query_start_loc: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    shard_page_groups: int = 0,
+    shard_world_size: int = 1,
+) -> None:
+    from . import _cutedsl
+
+    state = require_prepared(
+        plan_from_handle(plan_handle), "attention.isoindex", index_query.device
+    )
+    if not isinstance(state, _MaterializedPlan) or not isinstance(
+        state.programs, IsoIndexPrograms
+    ):
+        raise RuntimeError(
+            "IsoIndex commit_and_select_groups requires a retained native plan"
+        )
+    caps = state.caps
+    layout = state._layout
+    rows = int(index_query.shape[0])
+    if not 0 < rows <= int(caps.max_q_rows):
+        raise ValueError("query rows must be within the planned IsoIndex capacity")
+    is_hero_single = _is_hero_fused_decode(caps, rows, cache_only=False)
+    is_multi_verify = _is_fused_multi_verify(caps, rows, layout, cache_only=False)
+    if not is_hero_single and not (is_multi_verify and query_start_loc is not None):
+        raise ValueError(
+            "commit_and_select_groups requires position_axes=1 and decode-sized rows "
+            "(single_token_per_request=True, or multi-token verify with query_start_loc)"
+        )
+    _validate_sentinel_overrides(
+        rows=rows,
+        max_batch=caps.max_batch,
+        device=caps.device,
+        require_raw_slots=False,
+        iso_request_ids=iso_request_ids,
+        iso_query_positions=iso_query_positions,
+        iso_sequence_lengths=iso_sequence_lengths,
+        iso_raw_state_slot_ids=None,
+    )
+    _validate_sentinel_overrides(
+        rows=rows,
+        max_batch=caps.max_batch,
+        device=caps.device,
+        require_raw_slots=True,
+        iso_request_ids=commit_iso_request_ids,
+        iso_query_positions=commit_iso_query_positions,
+        iso_sequence_lengths=commit_iso_sequence_lengths,
+        iso_raw_state_slot_ids=commit_iso_raw_state_slot_ids,
+    )
+    _require_commit_selection_abi(
+        state.abi,
+        request_ids=request_ids,
+        rope_positions=rope_positions,
+        index_query=index_query,
+        raw_index_key=raw_index_key,
+        isoindex_msb=isoindex_msb,
+        isoindex_lsb=isoindex_lsb,
+        isoindex_scale=isoindex_scale,
+        compressed_block_table=compressed_block_table,
+        raw_k_ring=raw_k_ring,
+        raw_logical_positions=raw_logical_positions,
+        raw_rope_positions=raw_rope_positions,
+        raw_interval_start_positions=raw_interval_start_positions,
+        raw_state_slot_ids=raw_state_slot_ids,
+        index_q_norm_weight=index_q_norm_weight,
+        index_k_norm_weight=index_k_norm_weight,
+        rope_cos=rope_cos,
+        rope_sin=rope_sin,
+    )
+    _check_commit_select_groups_aliases(
+        scratch=scratch,
+        isoindex_msb=isoindex_msb,
+        isoindex_lsb=isoindex_lsb,
+        isoindex_scale=isoindex_scale,
+        raw_k_ring=raw_k_ring,
+        raw_logical_positions=raw_logical_positions,
+        raw_rope_positions=raw_rope_positions,
+        raw_interval_start_positions=raw_interval_start_positions,
+        index_query=index_query,
+        raw_index_key=raw_index_key,
+        request_ids=request_ids,
+        query_positions=query_positions,
+        rope_positions=rope_positions,
+        sequence_lengths=sequence_lengths,
+        commit_compressed_block_table=commit_compressed_block_table,
+        commit_query_positions=commit_query_positions,
+        commit_sequence_lengths=commit_sequence_lengths,
+        is_prefilling=is_prefilling,
+        iso_request_ids=iso_request_ids,
+        iso_query_positions=iso_query_positions,
+        iso_sequence_lengths=iso_sequence_lengths,
+        commit_iso_request_ids=commit_iso_request_ids,
+        commit_iso_query_positions=commit_iso_query_positions,
+        commit_iso_sequence_lengths=commit_iso_sequence_lengths,
+        commit_iso_raw_state_slot_ids=commit_iso_raw_state_slot_ids,
+        query_start_loc=query_start_loc,
+        packed_out=packed_out,
+        shard_rank=shard_rank,
+    )
+
+    gauge = IsoIndexGauge.from_validated(
+        mu_k_nope=gauge_mu_k_nope,
+        gq_rope=gauge_gq_rope,
+        gk_rope=gauge_gk_rope,
+        GQ_nope=gauge_GQ_nope,
+        GK_nope=gauge_GK_nope,
+        rad128=gauge_rad128,
+    )
+    pool = _make_pool_facade(isoindex_msb, isoindex_lsb, isoindex_scale, caps.lsb_bits)
+    topk_group_ids = _scratch_view(
+        scratch,
+        offset_bytes=layout.topk_group_ids_offset,
+        shape=(int(caps.max_q_rows), BUDGET_GROUPS),
+        dtype=torch.int32,
+    )
+    topk_group_scores = (
+        _scratch_view(
+            scratch,
+            offset_bytes=layout.topk_group_scores_offset,
+            shape=(int(caps.max_q_rows), BUDGET_GROUPS),
+            dtype=torch.float32,
+        )
+        if return_scores
+        else None
+    )
+    ws = _make_ws_facade(
+        scratch,
+        layout,
+        max_groups=caps.max_groups,
+        lsb_bits=caps.lsb_bits,
+        selected_positions=None,
+        out_group_ids=topk_group_ids[:rows],
+        out_group_scores=(
+            topk_group_scores[:rows] if topk_group_scores is not None else None
+        ),
+        tables_lut=tables_lut,
+        tables_sub_thresh=tables_sub_thresh,
+    )
+
+    with torch.cuda.device(caps.device):
+        same_commit_meta = (
+            commit_query_positions.data_ptr() == query_positions.data_ptr()
+            and commit_sequence_lengths.data_ptr() == sequence_lengths.data_ptr()
+        )
+        if (
+            iso_request_ids is None
+            and commit_iso_request_ids is None
+            and not same_commit_meta
+        ):
+            raise ValueError(
+                "commit_and_select_groups requires sentinel overrides when "
+                "commit and local selection metadata differ"
+            )
+        if same_commit_meta and iso_request_ids is None and commit_iso_request_ids is None:
+            safe_req, safe_pos, safe_seq, commit_safe_raw = _resolve_sentinel_metadata(
+                rows=rows,
+                max_batch=caps.max_batch,
+                request_ids=request_ids,
+                query_positions=query_positions,
+                sequence_lengths=sequence_lengths,
+                raw_state_slot_ids=raw_state_slot_ids,
+                iso_request_ids=None,
+                iso_query_positions=None,
+                iso_sequence_lengths=None,
+                iso_raw_state_slot_ids=None,
+                scratch=scratch,
+                layout=layout,
+                support=state.programs.support,
+            )
+            commit_safe_req, commit_safe_pos, commit_safe_seq = (
+                safe_req,
+                safe_pos,
+                safe_seq,
+            )
+        else:
+            safe_req, safe_pos, safe_seq, _ = _resolve_sentinel_metadata(
+                rows=rows,
+                max_batch=caps.max_batch,
+                request_ids=request_ids,
+                query_positions=query_positions,
+                sequence_lengths=sequence_lengths,
+                raw_state_slot_ids=None,
+                iso_request_ids=iso_request_ids,
+                iso_query_positions=iso_query_positions,
+                iso_sequence_lengths=iso_sequence_lengths,
+                iso_raw_state_slot_ids=None,
+                scratch=scratch,
+                layout=layout,
+                support=state.programs.support,
+            )
+            commit_safe_req, commit_safe_pos, commit_safe_seq, commit_safe_raw = (
+                _resolve_sentinel_metadata(
+                    rows=rows,
+                    max_batch=caps.max_batch,
+                    request_ids=request_ids,
+                    query_positions=commit_query_positions,
+                    sequence_lengths=commit_sequence_lengths,
+                    raw_state_slot_ids=raw_state_slot_ids,
+                    iso_request_ids=commit_iso_request_ids,
+                    iso_query_positions=commit_iso_query_positions,
+                    iso_sequence_lengths=commit_iso_sequence_lengths,
+                    iso_raw_state_slot_ids=commit_iso_raw_state_slot_ids,
+                    scratch=scratch,
+                    layout=layout,
+                    support=state.programs.support,
+                )
+            )
+        fused_sel_kwargs = dict(
+            pool=pool,
+            ws=ws,
+            gauge=gauge,
+            index_query=index_query,
+            comp_block_table=compressed_block_table,
+            query_positions=safe_pos,
+            sequence_lengths=safe_seq,
+            request_ids=safe_req,
+            rope_positions=rope_positions,
+            raw_index_key=raw_index_key,
+            raw_state_slot_ids=commit_safe_raw,
+            raw_k_ring=raw_k_ring,
+            raw_logical_positions=raw_logical_positions,
+            raw_rope_positions=raw_rope_positions,
+            raw_interval_start_positions=raw_interval_start_positions,
+            is_prefilling=is_prefilling,
+            k_norm_w=index_k_norm_weight,
+            commit_comp_block_table=commit_compressed_block_table,
+            commit_request_ids=commit_safe_req,
+            commit_query_positions=commit_safe_pos,
+            commit_sequence_lengths=commit_safe_seq,
+            query_start_loc=query_start_loc if is_multi_verify else None,
+            max_batch=int(caps.max_batch) if is_multi_verify else None,
+            z_param=float(caps.z_param),
+            apply_norm_rope=True,
+            q_norm_w=index_q_norm_weight,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            rms_eps=float(caps.rms_norm_eps),
+            out_group_ids_out=topk_group_ids[:rows],
+            out_group_scores_out=(
+                topk_group_scores[:rows] if topk_group_scores is not None else None
+            ),
+            return_scores=bool(return_scores),
+            packed_out=packed_out,
+            shard_rank=shard_rank,
+            shard_page_groups=int(shard_page_groups),
+            shard_world_size=int(shard_world_size),
+            programs=state.programs.cutedsl,
+        )
+        if is_multi_verify and _use_quad_selector(caps, rows):
+            _cutedsl.select_positions_prefill_cutedsl(
+                **fused_sel_kwargs,
+                selected_positions_out=None,
+            )
+        else:
+            _cutedsl.select_positions_cutedsl(**fused_sel_kwargs)
+
+
+@_isoindex_commit_and_select_groups_op.register_fake
+def _isoindex_commit_and_select_groups_fake(
+    plan_handle: int,
+    index_query: torch.Tensor,
+    raw_index_key: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    commit_compressed_block_table: torch.Tensor,
+    commit_query_positions: torch.Tensor,
+    commit_sequence_lengths: torch.Tensor,
+    is_prefilling: torch.Tensor,
+    scratch: torch.Tensor,
+    isoindex_msb: torch.Tensor,
+    isoindex_lsb: torch.Tensor,
+    isoindex_scale: torch.Tensor,
+    compressed_block_table: torch.Tensor,
+    raw_k_ring: torch.Tensor,
+    raw_logical_positions: torch.Tensor,
+    raw_rope_positions: torch.Tensor,
+    raw_interval_start_positions: torch.Tensor,
+    raw_state_slot_ids: torch.Tensor,
+    index_q_norm_weight: torch.Tensor,
+    index_k_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    gauge_mu_k_nope: torch.Tensor,
+    gauge_gq_rope: torch.Tensor,
+    gauge_gk_rope: torch.Tensor,
+    gauge_GQ_nope: torch.Tensor,
+    gauge_GK_nope: torch.Tensor,
+    gauge_rad128: torch.Tensor,
+    tables_lut: torch.Tensor,
+    tables_sub_thresh: torch.Tensor,
+    iso_request_ids: torch.Tensor | None = None,
+    iso_query_positions: torch.Tensor | None = None,
+    iso_sequence_lengths: torch.Tensor | None = None,
+    commit_iso_request_ids: torch.Tensor | None = None,
+    commit_iso_query_positions: torch.Tensor | None = None,
+    commit_iso_sequence_lengths: torch.Tensor | None = None,
+    commit_iso_raw_state_slot_ids: torch.Tensor | None = None,
+    return_scores: bool = False,
+    query_start_loc: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    shard_page_groups: int = 0,
+    shard_world_size: int = 1,
 ) -> None:
     return None
 
@@ -3738,6 +4319,45 @@ def run(
         )
 
 
+def _validate_packed_out(
+    *,
+    caps: Caps,
+    rows: int,
+    packed_out: torch.Tensor | None,
+    shard_rank: torch.Tensor | None,
+    shard_page_groups: int,
+    shard_world_size: int,
+) -> None:
+    if packed_out is None:
+        if shard_rank is not None:
+            raise ValueError("shard_rank requires packed_out")
+        return
+    if int(caps.max_q_rows) > _DECODE_DIRECT_ROW_CAP:
+        raise ValueError(
+            f"packed_out requires decode/verify plan with max_q_rows <= {_DECODE_DIRECT_ROW_CAP}"
+        )
+    _check_tensor(
+        packed_out,
+        name="packed_out",
+        device=caps.device,
+        shape=(rows, BUDGET_GROUPS * 2),
+        dtype=torch.int32,
+        contiguous=True,
+    )
+    if shard_rank is None:
+        raise ValueError("packed_out requires shard_rank tensor")
+    _check_tensor(
+        shard_rank,
+        name="shard_rank",
+        device=caps.device,
+        shape=(1,),
+        dtype=torch.int64,
+        contiguous=True,
+    )
+    if int(shard_page_groups) <= 0 or int(shard_world_size) <= 0:
+        raise ValueError("packed_out requires positive shard_page_groups and shard_world_size")
+
+
 def select_groups(
     binding: Binding,
     *,
@@ -3750,6 +4370,11 @@ def select_groups(
     iso_query_positions: torch.Tensor | None = None,
     iso_sequence_lengths: torch.Tensor | None = None,
     return_scores: bool = False,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    shard_page_groups: int = 0,
+    shard_world_size: int = 1,
+    out_group_ids: torch.Tensor | None = None,
 ) -> LocalSelection:
     """Score populated IsoIndex bit-plane caches and return top-512 group IDs (and optional scores)."""
     if not isinstance(binding, Binding) or not isinstance(binding.plan, Plan):
@@ -3788,6 +4413,25 @@ def select_groups(
     if int(rope_positions.stride(0)) <= 0 or int(rope_positions.stride(1)) <= 0:
         raise ValueError("rope_positions must have positive row and axis strides")
     _require_non_overlapping_layout("rope_positions", rope_positions)
+    _validate_packed_out(
+        caps=caps,
+        rows=rows,
+        packed_out=packed_out,
+        shard_rank=shard_rank,
+        shard_page_groups=shard_page_groups,
+        shard_world_size=shard_world_size,
+    )
+    if out_group_ids is not None:
+        if packed_out is not None:
+            raise ValueError("out_group_ids and packed_out are mutually exclusive")
+        _check_tensor(
+            out_group_ids,
+            name="out_group_ids",
+            device=caps.device,
+            shape=(rows, BUDGET_GROUPS),
+            dtype=torch.int32,
+            contiguous=True,
+        )
     gauge = binding.gauge
     tables = binding.tables
     want_scores = bool(return_scores)
@@ -3818,6 +4462,201 @@ def select_groups(
         iso_query_positions,
         iso_sequence_lengths,
         want_scores,
+        packed_out,
+        shard_rank,
+        int(shard_page_groups),
+        int(shard_world_size),
+        out_group_ids,
+    )
+    layout = binding.state._layout
+    if out_group_ids is not None:
+        group_ids = out_group_ids
+    else:
+        indices_offset = (
+            int(layout.topk_group_ids_offset_key)
+            if torch.compiler.is_compiling()
+            else int(layout.topk_group_ids_offset)
+        )
+        group_ids = _scratch_view(
+            binding.scratch,
+            offset_bytes=indices_offset,
+            shape=(rows, BUDGET_GROUPS),
+            dtype=torch.int32,
+        )
+    if want_scores:
+        scores_offset = (
+            int(layout.topk_group_scores_offset_key)
+            if torch.compiler.is_compiling()
+            else int(layout.topk_group_scores_offset)
+        )
+        scores = _scratch_view(
+            binding.scratch,
+            offset_bytes=scores_offset,
+            shape=(rows, BUDGET_GROUPS),
+            dtype=torch.float32,
+        )
+    else:
+        scores = None
+    return LocalSelection(group_ids=group_ids, scores=scores)
+
+
+def commit_and_select_groups(
+    binding: Binding,
+    *,
+    index_query: torch.Tensor,
+    raw_index_key: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    rope_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    commit_compressed_block_table: torch.Tensor,
+    commit_query_positions: torch.Tensor,
+    commit_sequence_lengths: torch.Tensor,
+    is_prefilling: torch.Tensor,
+    iso_request_ids: torch.Tensor | None = None,
+    iso_query_positions: torch.Tensor | None = None,
+    iso_sequence_lengths: torch.Tensor | None = None,
+    commit_iso_request_ids: torch.Tensor | None = None,
+    commit_iso_query_positions: torch.Tensor | None = None,
+    commit_iso_sequence_lengths: torch.Tensor | None = None,
+    commit_iso_raw_state_slot_ids: torch.Tensor | None = None,
+    return_scores: bool = False,
+    query_start_loc: torch.Tensor | None = None,
+    packed_out: torch.Tensor | None = None,
+    shard_rank: torch.Tensor | None = None,
+    shard_page_groups: int = 0,
+    shard_world_size: int = 1,
+) -> LocalSelection:
+    """Horizontally fuse 1-axis raw-ring/bit-plane commit with sharded top-512 group selection."""
+    if not isinstance(binding, Binding) or not isinstance(binding.plan, Plan):
+        raise TypeError("IsoIndex commit_and_select_groups requires a prepared binding")
+    if binding.selection_stream is not None:
+        raise ValueError(
+            "commit_and_select_groups() requires the calling stream (no selection_stream)"
+        )
+    caps = binding.state.caps
+    if index_query.device.type != "cuda":
+        raise RuntimeError("IsoIndex commit_and_select_groups requires a CUDA device")
+    rows = int(index_query.shape[0])
+    if not 0 < rows <= int(caps.max_q_rows):
+        raise ValueError("query rows must be within the planned IsoIndex capacity")
+    for tensor, name, shape, dtypes in (
+        (index_query, "index_query", (rows, INDEX_HEADS, INDEX_HEAD_DIM), (torch.bfloat16,)),
+        (raw_index_key, "raw_index_key", (rows, INDEX_HEAD_DIM), (torch.bfloat16,)),
+        (request_ids, "request_ids", (rows,), (torch.int32, torch.int64)),
+        (query_positions, "query_positions", (rows,), (torch.int64,)),
+        (rope_positions, "rope_positions", (rows, int(caps.position_axes)), (torch.int64,)),
+        (sequence_lengths, "sequence_lengths", (int(caps.max_batch),), (torch.int32,)),
+        (commit_query_positions, "commit_query_positions", (rows,), (torch.int64,)),
+        (commit_sequence_lengths, "commit_sequence_lengths", (int(caps.max_batch),), (torch.int32,)),
+        (is_prefilling, "is_prefilling", (int(caps.max_batch),), (torch.bool,)),
+    ):
+        _check_tensor(
+            tensor,
+            name=name,
+            device=caps.device,
+            shape=shape,
+            dtype=dtypes,
+            contiguous=name not in ("rope_positions", "index_query", "raw_index_key"),
+        )
+    if query_start_loc is not None:
+        _check_tensor(
+            query_start_loc,
+            name="query_start_loc",
+            device=caps.device,
+            shape=(int(caps.max_batch) + 1,),
+            dtype=(torch.int32,),
+            contiguous=True,
+        )
+    if (
+        commit_compressed_block_table.ndim != 2
+        or int(commit_compressed_block_table.shape[0]) != int(caps.max_batch)
+        or int(commit_compressed_block_table.shape[1]) < int(caps.compressed_table_width)
+    ):
+        raise ValueError(
+            "commit_compressed_block_table must have shape [max_batch, width >= compressed_table_width]"
+        )
+    _check_tensor(
+        commit_compressed_block_table,
+        name="commit_compressed_block_table",
+        device=caps.device,
+        shape=tuple(commit_compressed_block_table.shape),
+        dtype=torch.int32,
+        contiguous=True,
+    )
+    for tensor, name in (
+        (index_query, "index_query"),
+        (raw_index_key, "raw_index_key"),
+    ):
+        tail_elements = math.prod(tensor.shape[1:])
+        if (
+            int(tensor.stride(0)) < tail_elements
+            or int(tensor.stride(-1)) != 1
+            or (tensor.ndim == 3 and int(tensor.stride(1)) != int(tensor.shape[2]))
+        ):
+            raise ValueError(f"{name} requires non-overlapping dense rows")
+    if int(rope_positions.stride(0)) <= 0 or int(rope_positions.stride(1)) <= 0:
+        raise ValueError("rope_positions must have positive row and axis strides")
+    _require_non_overlapping_layout("rope_positions", rope_positions)
+    _validate_packed_out(
+        caps=caps,
+        rows=rows,
+        packed_out=packed_out,
+        shard_rank=shard_rank,
+        shard_page_groups=shard_page_groups,
+        shard_world_size=shard_world_size,
+    )
+
+    gauge = binding.gauge
+    tables = binding.tables
+    want_scores = bool(return_scores)
+    _isoindex_commit_and_select_groups_op(
+        binding.plan.handle,
+        index_query,
+        raw_index_key,
+        request_ids,
+        query_positions,
+        rope_positions,
+        sequence_lengths,
+        commit_compressed_block_table,
+        commit_query_positions,
+        commit_sequence_lengths,
+        is_prefilling,
+        binding.scratch,
+        binding.isoindex_msb,
+        binding.isoindex_lsb,
+        binding.isoindex_scale,
+        binding.compressed_block_table,
+        binding.raw_k_ring,
+        binding.raw_logical_positions,
+        binding.raw_rope_positions,
+        binding.raw_interval_start_positions,
+        binding.raw_state_slot_ids,
+        binding.index_q_norm_weight,
+        binding.index_k_norm_weight,
+        binding.rope_cos,
+        binding.rope_sin,
+        gauge.mu_k_nope,
+        gauge.gq_rope,
+        gauge.gk_rope,
+        gauge.GQ_nope,
+        gauge.GK_nope,
+        gauge.rad128,
+        tables.lut,
+        tables.sub_thresh,
+        iso_request_ids,
+        iso_query_positions,
+        iso_sequence_lengths,
+        commit_iso_request_ids,
+        commit_iso_query_positions,
+        commit_iso_sequence_lengths,
+        commit_iso_raw_state_slot_ids,
+        want_scores,
+        query_start_loc,
+        packed_out,
+        shard_rank,
+        int(shard_page_groups),
+        int(shard_world_size),
     )
     layout = binding.state._layout
     indices_offset = (
@@ -3885,6 +4724,7 @@ __all__ = [
     "bind",
     "cache_requirements",
     "clear_caches",
+    "commit_and_select_groups",
     "invocation_from_descriptors",
     "invocation_from_tensors",
     "is_supported",
