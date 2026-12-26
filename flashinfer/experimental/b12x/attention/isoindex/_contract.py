@@ -335,6 +335,7 @@ class Caps:
     lsb_bits: int = 4
     z_param: float = 1.0
     single_token_per_request: bool = False
+    page_shard_world: int = 1
     position_axes: int = 1
     mrope_sections: tuple[int, int, int] | None = None
     mrope_interleaved: bool = False
@@ -372,6 +373,7 @@ class Caps:
             "compress_ratio",
             "budget",
             "lsb_bits",
+            "page_shard_world",
             "position_axes",
         ):
             val = getattr(self, name)
@@ -401,6 +403,18 @@ class Caps:
             )
         if int(self.lsb_bits) not in (2, 4):
             raise ValueError(f"IsoIndex lsb_bits must be 2 or 4, got {self.lsb_bits}")
+        if int(self.page_shard_world) not in (1, 2, 4):
+            raise ValueError(
+                f"IsoIndex page_shard_world must be 1, 2, or 4, got {self.page_shard_world}"
+            )
+        if (
+            int(self.page_shard_world) > 1
+            and int(self.max_seq_len) % (PAGE_TOKENS * int(self.page_shard_world)) != 0
+        ):
+            raise ValueError(
+                "IsoIndex page_shard_world > 1 requires max_seq_len divisible by "
+                "main_page_size * page_shard_world"
+            )
         if (
             not isinstance(self.z_param, (int, float))
             or isinstance(self.z_param, bool)
@@ -498,7 +512,9 @@ class Caps:
             )
         if int(self.num_main_cache_pages) * PAGE_TOKENS < int(self.max_seq_len):
             raise ValueError("main cache capacity cannot cover max_seq_len")
-        if int(self.num_compressed_cache_pages) * PAGE_SIZE_GROUPS < self.max_groups:
+        if int(self.num_compressed_cache_pages) * PAGE_SIZE_GROUPS < (
+            int(self.max_seq_len) // COMPRESS_RATIO
+        ):
             raise ValueError("compressed cache capacity cannot cover max_seq_len")
         if int(self.position_axes) not in (1, 3):
             raise ValueError("position_axes must be 1 or 3")
@@ -557,7 +573,7 @@ class Caps:
 
     @property
     def max_groups(self) -> int:
-        return int(self.max_seq_len) // COMPRESS_RATIO
+        return (int(self.max_seq_len) // COMPRESS_RATIO) // int(self.page_shard_world)
 
     @property
     def main_table_width(self) -> int:
@@ -565,7 +581,7 @@ class Caps:
 
     @property
     def compressed_table_width(self) -> int:
-        return math.ceil(self.max_groups / PAGE_SIZE_GROUPS)
+        return math.ceil((int(self.max_seq_len) // COMPRESS_RATIO) / PAGE_SIZE_GROUPS)
 
 
 @dataclass(frozen=True)
@@ -1110,6 +1126,7 @@ def _query_from_caps(caps: Caps, invocation: FrozenMapping) -> IsoIndexQuery:
         lsb_bits=caps.lsb_bits,
         z_param=caps.z_param,
         single_token_per_request=caps.single_token_per_request,
+        page_shard_world=caps.page_shard_world,
         attention_splits=caps.attention_splits,
         score_workspace_bytes=caps.score_workspace_bytes,
         abi=abi,
@@ -1140,6 +1157,7 @@ def _caps_from_query(query: IsoIndexQuery, *, ordinal: int) -> Caps:
         lsb_bits=query.lsb_bits,
         z_param=query.z_param,
         single_token_per_request=query.single_token_per_request,
+        page_shard_world=query.page_shard_world,
         position_axes=query.position_axes,
         mrope_sections=query.mrope_sections,
         mrope_interleaved=query.mrope_interleaved,
@@ -1551,6 +1569,7 @@ def compile_isoindex(
             caps, int(caps.max_q_rows), cache_only=False
         )
         include_topk_pack = int(caps.max_q_rows) <= _DECODE_DIRECT_ROW_CAP
+        use_pdl = int(caps.max_q_rows) <= _DECODE_DIRECT_ROW_CAP
         cutedsl = compile_cutedsl_kernels(
             int(ordinal),
             lsb_bits=caps.lsb_bits,
@@ -1559,6 +1578,8 @@ def compile_isoindex(
             include_prefill=include_prefill,
             include_multi_commit_prep=include_multi_commit_prep,
             include_topk_pack=include_topk_pack,
+            use_pdl=use_pdl,
+            page_shard_world=caps.page_shard_world,
         )
 
     return IsoIndexPrograms(
@@ -2696,6 +2717,7 @@ def _launch_stage1_selector(
         shard_rank=shard_rank,
         shard_page_groups=int(shard_page_groups),
         shard_world_size=int(shard_world_size),
+        page_shard_world=int(caps.page_shard_world),
         programs=programs.cutedsl,
     )
     if _use_quad_selector(caps, rows):
@@ -2799,6 +2821,11 @@ def _isoindex_run_impl(
     fused_multi_verify = _is_fused_multi_verify(
         caps, rows, layout, cache_only=cache_only
     )
+    prep_shard_rank = (
+        torch.zeros((1,), dtype=torch.int64, device=caps.device)
+        if int(caps.page_shard_world) > 1
+        else None
+    )
 
     with torch.cuda.device(caps.device):
         if hero_fused_decode or fused_multi_verify:
@@ -2843,6 +2870,8 @@ def _isoindex_run_impl(
                 rope_cos=rope_cos,
                 rope_sin=rope_sin,
                 rms_eps=float(caps.rms_norm_eps),
+                shard_rank=prep_shard_rank,
+                page_shard_world=int(caps.page_shard_world),
                 programs=programs.cutedsl,
             )
             if fused_multi_verify and _use_quad_selector(caps, rows):
@@ -2962,6 +2991,7 @@ def _isoindex_run_impl(
                 rope_sin=rope_sin,
                 selected_positions_out=selected_positions[:rows],
                 topk_group_ids_out=topk_group_ids[:rows],
+                shard_rank=prep_shard_rank,
             )
 
     if selection_only or query is None:
@@ -3862,6 +3892,7 @@ def _isoindex_commit_and_select_groups_op(
             shard_rank=shard_rank,
             shard_page_groups=int(shard_page_groups),
             shard_world_size=int(shard_world_size),
+            page_shard_world=int(caps.page_shard_world),
             programs=state.programs.cutedsl,
         )
         if is_multi_verify and _use_quad_selector(caps, rows):
@@ -4031,6 +4062,11 @@ def _run(
     if not isinstance(binding, Binding):
         raise TypeError("binding must be an isoindex.Binding")
     caps = binding.state.caps
+    if programs is None and int(caps.page_shard_world) > 1 and not cache_only:
+        raise ValueError(
+            "IsoIndex run() requires page_shard_world=1; use select_groups() or "
+            "commit_and_select_groups() for page-sharded selection plans"
+        )
     if not isinstance(query, torch.Tensor):
         raise TypeError("query must be a tensor")
     if index_query.device.type != "cuda":
@@ -4329,6 +4365,18 @@ def _validate_packed_out(
     shard_world_size: int,
 ) -> None:
     if packed_out is None:
+        if int(caps.page_shard_world) > 1:
+            if shard_rank is None:
+                raise ValueError("page_shard_world > 1 requires shard_rank tensor")
+            _check_tensor(
+                shard_rank,
+                name="shard_rank",
+                device=caps.device,
+                shape=(1,),
+                dtype=torch.int64,
+                contiguous=True,
+            )
+            return
         if shard_rank is not None:
             raise ValueError("shard_rank requires packed_out")
         return
@@ -4356,6 +4404,17 @@ def _validate_packed_out(
     )
     if int(shard_page_groups) <= 0 or int(shard_world_size) <= 0:
         raise ValueError("packed_out requires positive shard_page_groups and shard_world_size")
+    if int(caps.page_shard_world) > 1:
+        if int(shard_world_size) != int(caps.page_shard_world):
+            raise ValueError(
+                f"shard_world_size ({shard_world_size}) must match "
+                f"caps.page_shard_world ({caps.page_shard_world})"
+            )
+        if int(shard_page_groups) != PAGE_SIZE_GROUPS:
+            raise ValueError(
+                f"page_shard_world > 1 requires shard_page_groups={PAGE_SIZE_GROUPS}, "
+                f"got {shard_page_groups}"
+            )
 
 
 def select_groups(

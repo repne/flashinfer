@@ -64,6 +64,7 @@ class IsoIndexQuery:
     z_param: float
     single_token_per_request: bool
     abi: FrozenMapping
+    page_shard_world: int = 1
     attention_splits: int = 0
     score_workspace_bytes: int | None = None
     selected_forward_fp8: bool = False
@@ -188,12 +189,25 @@ def _validate_query(
         "num_compressed_cache_pages",
         "compressed_page_size",
         "lsb_bits",
+        "page_shard_world",
     ):
         value = getattr(query, int_field)
         if isinstance(value, bool) or not isinstance(value, int):
             raise TypeError(f"IsoIndex {int_field} must be an integer")
     if query.lsb_bits not in (2, 4):
         raise ValueError(f"IsoIndex lsb_bits must be 2 or 4, got {query.lsb_bits}")
+    if query.page_shard_world not in (1, 2, 4):
+        raise ValueError(
+            f"IsoIndex page_shard_world must be 1, 2, or 4, got {query.page_shard_world}"
+        )
+    if (
+        query.page_shard_world > 1
+        and query.max_seq_len % (query.main_page_size * query.page_shard_world) != 0
+    ):
+        raise ValueError(
+            "IsoIndex page_shard_world > 1 requires max_seq_len divisible by "
+            "main_page_size * page_shard_world"
+        )
     if (
         not isinstance(query.z_param, (int, float))
         or isinstance(query.z_param, bool)
